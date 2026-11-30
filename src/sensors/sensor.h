@@ -16,6 +16,13 @@
  *
  * Every reading from a simulated backend carries MSG_FLAG_SIMULATED.
  *
+ * Shutdown on SIGTERM/SIGINT: the handler only sets a flag; the sampling
+ * loop sees it (the signal interrupts its sleep) and returns, then the hub
+ * socket and backend are closed, SENSOR_EXIT is logged (code=, reason=,
+ * sig=), STOP is logged last, and the process exits 0 with only the
+ * standard descriptors open. Every other exit also logs SENSOR_EXIT, with
+ * reason=count, disconnect or error.
+ *
  * Exit codes:
  *   0  clean exit (--count reached, or SIGTERM/SIGINT)
  *   1  runtime failure (backend init, hub connect/send, hub disconnected)

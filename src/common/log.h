@@ -64,7 +64,8 @@ enum log_level {
     X(STORE_ERROR)      /* storage write failed */                            \
     X(SIGNAL)           /* signal received (e.g. SIGTERM, SIGHUP) */          \
     X(SYSCALL_FAIL)     /* a syscall failed; message names call and errno */  \
-    X(SAMPLE_OVERRUN)   /* sensor missed sample ticks; skipped, no burst */
+    X(SAMPLE_OVERRUN)   /* sensor missed sample ticks; skipped, no burst */ \
+    X(SENSOR_EXIT)      /* sensor process exiting; code= and reason= */
 
 #define LOG_EVENT_ENUM_(name) EV_##name,
 enum log_ev {

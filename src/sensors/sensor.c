@@ -25,10 +25,19 @@
 
 static volatile sig_atomic_t stop_requested;
 
+/* Records which signal asked us to stop; nonzero means stop. */
 static void on_stop(int sig)
 {
-    (void)sig;
-    stop_requested = 1;
+    stop_requested = sig;
+}
+
+static const char *sig_name(int sig)
+{
+    switch (sig) {
+    case SIGTERM: return "TERM";
+    case SIGINT:  return "INT";
+    default:      return "?";
+    }
 }
 
 static const char *proc_name(enum sensor_kind kind)
@@ -140,6 +149,7 @@ int sensor_main(enum sensor_kind kind, int argc, char **argv)
         return EXIT_RUNTIME;
 
     int exit_code = EXIT_RUNTIME;
+    const char *reason = "error";
     int fd = -1;
     struct sensor_loop_stats stats = { 0 };
     struct backend b;
@@ -147,7 +157,7 @@ int sensor_main(enum sensor_kind kind, int argc, char **argv)
     if (rc < 0) {
         log_error(EV_SENSOR_ERROR, "op=init backend=%s err=%s",
                   backend_name, strerror(-rc));
-        return EXIT_RUNTIME;
+        goto cleanup; /* backend_close() is a no-op on a failed init */
     }
 
     rc = install_signals();
@@ -157,6 +167,13 @@ int sensor_main(enum sensor_kind kind, int argc, char **argv)
     }
 
     fd = sock_connect(socket_path);
+    if (fd == -EINTR && stop_requested) {
+        /* Told to stop while connecting: nothing was sent, exit cleanly. */
+        log_info(EV_SIGNAL, "sig=%s readings=0", sig_name(stop_requested));
+        reason = "signal";
+        exit_code = EXIT_OK;
+        goto cleanup;
+    }
     if (fd < 0) {
         log_error(EV_SYSCALL_FAIL, "op=connect socket=%s err=%s",
                   socket_path, strerror(-fd));
@@ -175,6 +192,7 @@ int sensor_main(enum sensor_kind kind, int argc, char **argv)
     rc = sensor_loop(&cfg, &b, fd, &stats);
     if (rc == SOCK_DISCONNECTED) {
         log_error(EV_DISCONNECT, "socket=%s readings=%u", socket_path, stats.readings);
+        reason = "disconnect";
         goto cleanup;
     }
     if (rc < 0) {
@@ -182,19 +200,31 @@ int sensor_main(enum sensor_kind kind, int argc, char **argv)
                   stats.readings, strerror(-rc));
         goto cleanup;
     }
-    if (stop_requested)
-        log_info(EV_SIGNAL, "stopping readings=%u", stats.readings);
+    if (stop_requested) {
+        log_info(EV_SIGNAL, "sig=%s readings=%u", sig_name(stop_requested), stats.readings);
+        reason = "signal";
+    } else {
+        reason = "count";
+    }
     exit_code = EXIT_OK;
 
 cleanup:
-    if (fd >= 0 && sock_close(fd) < 0)
+    if (fd >= 0 && sock_close(fd) < 0) {
         exit_code = EXIT_RUNTIME;
+        reason = "error";
+    }
     rc = backend_close(&b);
     if (rc < 0) {
         log_error(EV_SENSOR_ERROR, "op=close backend=%s err=%s",
                   backend_name, strerror(-rc));
         exit_code = EXIT_RUNTIME;
+        reason = "error";
     }
+    /* Everything is released; record why we are leaving. */
+    log_event(exit_code == EXIT_OK ? LOG_LEVEL_INFO : LOG_LEVEL_ERROR, EV_SENSOR_EXIT,
+              "code=%d reason=%s%s%s readings=%u heartbeats=%u", exit_code, reason,
+              stop_requested ? " sig=" : "", stop_requested ? sig_name(stop_requested) : "",
+              stats.readings, stats.heartbeats);
     if (exit_code == EXIT_OK)
         log_info(EV_STOP, "readings=%u heartbeats=%u missed=%llu", stats.readings,
                  stats.heartbeats, (unsigned long long)stats.missed_ticks);
