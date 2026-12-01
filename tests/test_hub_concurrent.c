@@ -199,7 +199,7 @@ int main(int argc, char **argv)
     /* 5. Disconnect both, stop the hub. */
     assert(close(a) == 0);
     assert(close(b) == 0);
-    wait_for(hub_err, "] DISCONNECT ", 2, "HEARTBEAT_MISSED sensor=soil");
+    wait_for(hub_err, "] SENSOR_DISCONNECTED ", 2, "HEARTBEAT_MISSED sensor=soil");
     assert(kill(hub, SIGTERM) == 0);
     wait_for(hub_err, "] STOP", 1, NULL);
     assert(fclose(hub_err) == 0);

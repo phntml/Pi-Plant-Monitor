@@ -34,6 +34,13 @@
  * HEARTBEAT_MISSED, and again with recovered=1 when it next speaks. Stale
  * clients are not dropped; restarting sensors is the supervisor's job.
  *
+ * Every message is validated before use; a malformed one is logged as
+ * BAD_MSG (reason=size|type|sensor_id|sensor_id_mismatch) and dropped, but
+ * the connection stays open. A client's sensor_id is latched from its first
+ * valid message (reading or heartbeat); later messages must match it.
+ * When a client closes (or recv fails) it is removed from epoll, its fd is
+ * closed, and SENSOR_DISCONNECTED is logged.
+ *
  * Exit codes:
  *   0  clean exit (SIGTERM/SIGINT)
  *   1  runtime failure (socket, CSV, epoll or timer could not be set up)
@@ -62,7 +69,7 @@
 
 struct client {
     int fd;             /* -1: slot free */
-    uint32_t sensor_id; /* 0 until the first valid reading */
+    uint32_t sensor_id; /* 0 until the first valid reading or heartbeat */
     int64_t last_rx_ns; /* CLOCK_MONOTONIC of accept or last message */
     bool stale;         /* HEARTBEAT_MISSED logged, not yet recovered */
 };
@@ -118,7 +125,7 @@ static const char *client_name(const struct client *c)
 
 static void drop_client(int epfd, struct client *c)
 {
-    log_info(EV_DISCONNECT, "sensor=%s fd=%d", client_name(c), c->fd);
+    log_info(EV_SENSOR_DISCONNECTED, "sensor=%s fd=%d", client_name(c), c->fd);
     if (epoll_ctl(epfd, EPOLL_CTL_DEL, c->fd, NULL) < 0)
         log_warn(EV_SYSCALL_FAIL, "op=epoll_ctl_del fd=%d err=%s", c->fd, strerror(errno));
     if (sock_close(c->fd) < 0)
@@ -181,25 +188,33 @@ static void handle_client(int epfd, struct client *c, int store_fd)
         return;
     }
 
+    uint32_t id;
     switch (m.type) {
     case MSG_READING:
+        id = m.u.reading.sensor_id;
         break;
     case MSG_HEARTBEAT:
-        return;
+        id = m.u.heartbeat.sensor_id;
+        break;
     default:
         log_warn(EV_BAD_MSG, "from=%s reason=type type=%u", client_name(c), m.type);
         return;
     }
 
-    const struct msg_reading *r = &m.u.reading;
-    if (sensor_kind_name(r->sensor_id) == NULL) {
-        log_warn(EV_BAD_MSG, "from=%s reason=sensor_id sensor_id=%u",
-                 client_name(c), r->sensor_id);
+    if (sensor_kind_name(id) == NULL) {
+        log_warn(EV_BAD_MSG, "from=%s reason=sensor_id sensor_id=%u", client_name(c), id);
         return;
     }
-    if (c->sensor_id == 0)
-        c->sensor_id = r->sensor_id;
+    if (c->sensor_id != 0 && id != c->sensor_id) {
+        log_warn(EV_BAD_MSG, "from=%s reason=sensor_id_mismatch sensor_id=%u",
+                 client_name(c), id);
+        return;
+    }
+    c->sensor_id = id;
+    if (m.type == MSG_HEARTBEAT)
+        return;
 
+    const struct msg_reading *r = &m.u.reading;
     rc = store_append(store_fd, r);
     if (rc < 0)
         log_error(EV_STORE_ERROR, "sensor=%s seq=%u err=%s",

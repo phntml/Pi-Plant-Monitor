@@ -173,7 +173,7 @@ int main(int argc, char **argv)
 
     /* SEQPACKET delivers in order, so once the hub has seen both sensors
      * disconnect it has stored every reading they sent. */
-    wait_for(hub_err, "] DISCONNECT ", 2);
+    wait_for(hub_err, "] SENSOR_DISCONNECTED ", 2);
     assert(kill(hub, SIGTERM) == 0);
     wait_for(hub_err, "] STOP", 1);
     assert(fclose(hub_err) == 0);
