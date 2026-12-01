@@ -1,11 +1,17 @@
-#define _GNU_SOURCE /* getopt_long, ppoll */
+#define _GNU_SOURCE /* getopt_long, epoll_pwait */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <getopt.h>
-#include <poll.h>
 #include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
+#include <sys/timerfd.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "log.h"
@@ -17,28 +23,48 @@
  * Hub process (minimal): accepts sensor connections on a Unix socket and
  * appends every reading to a CSV through the store.
  *
- * Usage: hub [--socket=PATH] [--csv=PATH]
+ * Usage: hub [--socket=PATH] [--csv=PATH] [--stale-ms=N]
+ *
+ * One epoll loop serves the listening socket, every client, and a periodic
+ * timerfd. All descriptors are non-blocking and each ready client gets one
+ * receive per wake-up, so a silent or chatty sensor never holds up the rest.
+ *
+ * Every tick (HUB_TICK_MS) the hub checks for stale clients: one that has
+ * sent nothing (reading or heartbeat) for --stale-ms is logged once as
+ * HEARTBEAT_MISSED, and again with recovered=1 when it next speaks. Stale
+ * clients are not dropped; restarting sensors is the supervisor's job.
  *
  * Exit codes:
  *   0  clean exit (SIGTERM/SIGINT)
- *   1  runtime failure (socket or CSV could not be opened)
+ *   1  runtime failure (socket, CSV, epoll or timer could not be set up)
  *   2  usage error
  *
- * Not yet: staleness/sequence-gap checks, analysis, heartbeats, batching.
+ * Not yet: sequence-gap checks, analysis, hub heartbeats, batched store
+ * writes (their flushes will run from on_tick()).
  */
 
 #define EXIT_OK      0
 #define EXIT_RUNTIME 1
 #define EXIT_USAGE   2
 
-#define HUB_SOCKET_DEFAULT "hub.sock"
-#define HUB_CSV_DEFAULT    "readings.csv"
-#define HUB_MAX_CLIENTS    8
-#define HUB_BACKLOG        8
+#define HUB_SOCKET_DEFAULT   "hub.sock"
+#define HUB_CSV_DEFAULT      "readings.csv"
+#define HUB_MAX_CLIENTS      8
+#define HUB_BACKLOG          8
+#define HUB_TICK_MS          1000L
+#define HUB_STALE_MS_DEFAULT 6000L /* 3x the sensors' 2 s heartbeat */
+
+/* epoll_event.data.u32 tags; client slots use their index. */
+#define TAG_LISTEN UINT32_C(0xFFFFFFFF)
+#define TAG_TIMER  UINT32_C(0xFFFFFFFE)
+
+#define NS_PER_MS INT64_C(1000000)
 
 struct client {
     int fd;             /* -1: slot free */
     uint32_t sensor_id; /* 0 until the first valid reading */
+    int64_t last_rx_ns; /* CLOCK_MONOTONIC of accept or last message */
+    bool stale;         /* HEARTBEAT_MISSED logged, not yet recovered */
 };
 
 static volatile sig_atomic_t stop_requested;
@@ -51,8 +77,37 @@ static void on_stop(int sig)
 
 static void usage(FILE *out)
 {
-    fprintf(out, "usage: hub [--socket=PATH] [--csv=PATH]  (defaults: %s, %s)\n",
-            HUB_SOCKET_DEFAULT, HUB_CSV_DEFAULT);
+    fprintf(out, "usage: hub [--socket=PATH] [--csv=PATH] [--stale-ms=N]"
+                 "  (defaults: %s, %s, %ld)\n",
+            HUB_SOCKET_DEFAULT, HUB_CSV_DEFAULT, HUB_STALE_MS_DEFAULT);
+}
+
+static int64_t mono_ns(void)
+{
+    struct timespec ts;
+    /* CLOCK_MONOTONIC cannot fail with a valid pointer. */
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+static int set_nonblock(int fd)
+{
+    int fl = fcntl(fd, F_GETFL);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
+        log_error(EV_SYSCALL_FAIL, "op=fcntl fd=%d err=%s", fd, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+static int epoll_add(int epfd, int fd, uint32_t tag)
+{
+    struct epoll_event ev = { .events = EPOLLIN, .data.u32 = tag };
+    if (epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev) < 0) {
+        log_error(EV_SYSCALL_FAIL, "op=epoll_ctl_add fd=%d err=%s", fd, strerror(errno));
+        return -1;
+    }
+    return 0;
 }
 
 static const char *client_name(const struct client *c)
@@ -61,41 +116,60 @@ static const char *client_name(const struct client *c)
     return n != NULL ? n : "unknown";
 }
 
-static void drop_client(struct client *c)
+static void drop_client(int epfd, struct client *c)
 {
     log_info(EV_DISCONNECT, "sensor=%s fd=%d", client_name(c), c->fd);
+    if (epoll_ctl(epfd, EPOLL_CTL_DEL, c->fd, NULL) < 0)
+        log_warn(EV_SYSCALL_FAIL, "op=epoll_ctl_del fd=%d err=%s", c->fd, strerror(errno));
     if (sock_close(c->fd) < 0)
         log_warn(EV_SYSCALL_FAIL, "op=close fd=%d", c->fd);
-    c->fd = -1;
-    c->sensor_id = 0;
+    *c = (struct client){ .fd = -1 };
 }
 
-static void accept_client(int listen_fd, struct client *clients)
+static void accept_client(int epfd, int listen_fd, struct client *clients)
 {
     int fd = sock_accept(listen_fd);
+    if (fd == -EAGAIN || fd == -EWOULDBLOCK)
+        return; /* peer gave up before we got to it */
     if (fd < 0) {
         log_warn(EV_SYSCALL_FAIL, "op=accept err=%s", strerror(-fd));
         return;
     }
-    for (int i = 0; i < HUB_MAX_CLIENTS; i++) {
-        if (clients[i].fd < 0) {
-            clients[i].fd = fd;
-            clients[i].sensor_id = 0;
-            log_info(EV_CONNECT, "fd=%d", fd);
-            return;
-        }
+    if (set_nonblock(fd) < 0)
+        goto reject;
+    for (uint32_t i = 0; i < HUB_MAX_CLIENTS; i++) {
+        if (clients[i].fd >= 0)
+            continue;
+        if (epoll_add(epfd, fd, i) < 0)
+            goto reject;
+        clients[i] = (struct client){ .fd = fd, .last_rx_ns = mono_ns() };
+        log_info(EV_CONNECT, "fd=%d", fd);
+        return;
     }
     log_warn(EV_CONNECT, "fd=%d rejected=too_many_clients max=%d", fd, HUB_MAX_CLIENTS);
+reject:
     (void)sock_close(fd);
 }
 
-static void handle_client(struct client *c, int store_fd)
+static void handle_client(int epfd, struct client *c, int store_fd)
 {
     struct msg m;
     int rc = sock_recv(c->fd, &m);
+    if (rc == -EAGAIN || rc == -EWOULDBLOCK)
+        return; /* spurious wake-up; nothing queued */
     if (rc == SOCK_DISCONNECTED) {
-        drop_client(c);
+        drop_client(epfd, c);
         return;
+    }
+
+    /* Anything the peer sent, even a malformed packet, shows it is alive. */
+    if (rc == 0 || rc == -EMSGSIZE || rc == -EBADMSG) {
+        c->last_rx_ns = mono_ns();
+        if (c->stale) {
+            c->stale = false;
+            log_info(EV_HEARTBEAT_MISSED, "sensor=%s fd=%d recovered=1",
+                     client_name(c), c->fd);
+        }
     }
     if (rc == -EMSGSIZE || rc == -EBADMSG) {
         log_warn(EV_BAD_MSG, "from=%s reason=size", client_name(c));
@@ -103,7 +177,7 @@ static void handle_client(struct client *c, int store_fd)
     }
     if (rc < 0) {
         log_warn(EV_SYSCALL_FAIL, "op=recv sensor=%s err=%s", client_name(c), strerror(-rc));
-        drop_client(c);
+        drop_client(epfd, c);
         return;
     }
 
@@ -132,16 +206,39 @@ static void handle_client(struct client *c, int store_fd)
                   client_name(c), r->seq, strerror(-rc));
 }
 
+/* Periodic work: staleness checks (and, later, batched store flushes). */
+static void on_tick(int tfd, struct client *clients, int64_t stale_ns)
+{
+    uint64_t expirations;
+    if (read(tfd, &expirations, sizeof expirations) < 0 && errno != EAGAIN)
+        log_warn(EV_SYSCALL_FAIL, "op=read_timerfd err=%s", strerror(errno));
+
+    int64_t now = mono_ns();
+    for (int i = 0; i < HUB_MAX_CLIENTS; i++) {
+        struct client *c = &clients[i];
+        if (c->fd < 0 || c->stale)
+            continue;
+        int64_t silent = now - c->last_rx_ns;
+        if (silent > stale_ns) {
+            c->stale = true;
+            log_warn(EV_HEARTBEAT_MISSED, "sensor=%s fd=%d silent_ms=%lld",
+                     client_name(c), c->fd, (long long)(silent / NS_PER_MS));
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     static const struct option opts[] = {
-        { "socket", required_argument, NULL, 's' },
-        { "csv",    required_argument, NULL, 'c' },
-        { "help",   no_argument,       NULL, 'h' },
+        { "socket",   required_argument, NULL, 's' },
+        { "csv",      required_argument, NULL, 'c' },
+        { "stale-ms", required_argument, NULL, 't' },
+        { "help",     no_argument,       NULL, 'h' },
         { NULL, 0, NULL, 0 },
     };
     const char *socket_path = HUB_SOCKET_DEFAULT;
     const char *csv_path = HUB_CSV_DEFAULT;
+    long stale_ms = HUB_STALE_MS_DEFAULT;
 
     int opt;
     while ((opt = getopt_long(argc, argv, "", opts, NULL)) != -1) {
@@ -152,6 +249,18 @@ int main(int argc, char **argv)
         case 'c':
             csv_path = optarg;
             break;
+        case 't': {
+            char *end;
+            errno = 0;
+            stale_ms = strtol(optarg, &end, 10);
+            if (errno != 0 || end == optarg || *end != '\0' || stale_ms <= 0
+                || stale_ms > 24L * 3600 * 1000) {
+                fprintf(stderr, "hub: invalid --stale-ms '%s'\n", optarg);
+                usage(stderr);
+                return EXIT_USAGE;
+            }
+            break;
+        }
         case 'h':
             usage(stdout);
             return EXIT_OK;
@@ -165,18 +274,19 @@ int main(int argc, char **argv)
         usage(stderr);
         return EXIT_USAGE;
     }
+    const int64_t stale_ns = (int64_t)stale_ms * NS_PER_MS;
 
     if (log_open(NULL, "hub") < 0)
         return EXIT_RUNTIME;
 
     int exit_code = EXIT_RUNTIME;
-    int listen_fd = -1;
+    int listen_fd = -1, epfd = -1, tfd = -1;
     struct client clients[HUB_MAX_CLIENTS];
     for (int i = 0; i < HUB_MAX_CLIENTS; i++)
-        clients[i] = (struct client){ .fd = -1, .sensor_id = 0 };
+        clients[i] = (struct client){ .fd = -1 };
 
-    /* Block the stop signals except inside ppoll, so a signal can't slip in
-     * between checking stop_requested and going to sleep. */
+    /* Block the stop signals except inside epoll_pwait, so a signal can't
+     * slip in between checking stop_requested and going to sleep. */
     sigset_t block, wait_mask;
     sigemptyset(&block);
     sigaddset(&block, SIGTERM);
@@ -202,33 +312,64 @@ int main(int argc, char **argv)
         return EXIT_RUNTIME;
     }
 
+    epfd = epoll_create1(EPOLL_CLOEXEC);
+    if (epfd < 0) {
+        log_error(EV_SYSCALL_FAIL, "op=epoll_create1 err=%s", strerror(errno));
+        goto cleanup;
+    }
+
+    tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (tfd < 0) {
+        log_error(EV_SYSCALL_FAIL, "op=timerfd_create err=%s", strerror(errno));
+        goto cleanup;
+    }
+    /* Tick at least as often as the stale threshold, so detection lags it
+     * by at most one tick. */
+    long tick_ms = stale_ms < HUB_TICK_MS ? stale_ms : HUB_TICK_MS;
+    struct timespec tick = { .tv_sec = tick_ms / 1000, .tv_nsec = (tick_ms % 1000) * NS_PER_MS };
+    struct itimerspec its = { .it_interval = tick, .it_value = tick };
+    if (timerfd_settime(tfd, 0, &its, NULL) < 0) {
+        log_error(EV_SYSCALL_FAIL, "op=timerfd_settime err=%s", strerror(errno));
+        goto cleanup;
+    }
+    if (epoll_add(epfd, tfd, TAG_TIMER) < 0)
+        goto cleanup;
+
     listen_fd = sock_listen(socket_path, HUB_BACKLOG);
     if (listen_fd < 0) {
         log_error(EV_SYSCALL_FAIL, "op=listen socket=%s err=%s",
                   socket_path, strerror(-listen_fd));
         goto cleanup;
     }
-    log_info(EV_START, "socket=%s csv=%s", socket_path, csv_path);
+    if (set_nonblock(listen_fd) < 0 || epoll_add(epfd, listen_fd, TAG_LISTEN) < 0)
+        goto cleanup;
+    log_info(EV_START, "socket=%s csv=%s stale_ms=%ld", socket_path, csv_path, stale_ms);
 
     while (!stop_requested) {
-        struct pollfd pfds[1 + HUB_MAX_CLIENTS];
-        pfds[0] = (struct pollfd){ .fd = listen_fd, .events = POLLIN };
-        for (int i = 0; i < HUB_MAX_CLIENTS; i++)
-            pfds[1 + i] = (struct pollfd){ .fd = clients[i].fd, .events = POLLIN };
-
-        int n = ppoll(pfds, 1 + HUB_MAX_CLIENTS, NULL, &wait_mask);
+        struct epoll_event evs[2 + HUB_MAX_CLIENTS];
+        int n = epoll_pwait(epfd, evs, 2 + HUB_MAX_CLIENTS, -1, &wait_mask);
         if (n < 0) {
             if (errno == EINTR)
                 continue;
-            log_error(EV_SYSCALL_FAIL, "op=ppoll err=%s", strerror(errno));
+            log_error(EV_SYSCALL_FAIL, "op=epoll_pwait err=%s", strerror(errno));
             goto cleanup;
         }
 
-        for (int i = 0; i < HUB_MAX_CLIENTS; i++)
-            if (clients[i].fd >= 0 && pfds[1 + i].revents != 0)
-                handle_client(&clients[i], store_fd);
-        if (pfds[0].revents & POLLIN)
-            accept_client(listen_fd, clients);
+        /* Clients first, so a slot freed this round can be reused below. */
+        bool accept_ready = false, tick_ready = false;
+        for (int i = 0; i < n; i++) {
+            uint32_t tag = evs[i].data.u32;
+            if (tag == TAG_LISTEN)
+                accept_ready = true;
+            else if (tag == TAG_TIMER)
+                tick_ready = true;
+            else if (tag < HUB_MAX_CLIENTS && clients[tag].fd >= 0)
+                handle_client(epfd, &clients[tag], store_fd);
+        }
+        if (accept_ready)
+            accept_client(epfd, listen_fd, clients);
+        if (tick_ready)
+            on_tick(tfd, clients, stale_ns);
     }
     log_info(EV_SIGNAL, "stopping");
     exit_code = EXIT_OK;
@@ -236,7 +377,11 @@ int main(int argc, char **argv)
 cleanup:
     for (int i = 0; i < HUB_MAX_CLIENTS; i++)
         if (clients[i].fd >= 0)
-            drop_client(&clients[i]);
+            drop_client(epfd, &clients[i]);
+    if (tfd >= 0 && sock_close(tfd) < 0)
+        exit_code = EXIT_RUNTIME;
+    if (epfd >= 0 && sock_close(epfd) < 0)
+        exit_code = EXIT_RUNTIME;
     if (listen_fd >= 0) {
         if (sock_close(listen_fd) < 0)
             exit_code = EXIT_RUNTIME;
