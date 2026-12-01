@@ -39,14 +39,21 @@
  * the connection stays open. A client's sensor_id is latched from its first
  * valid message (reading or heartbeat); later messages must match it.
  * When a client closes (or recv fails) it is removed from epoll, its fd is
- * closed, and SENSOR_DISCONNECTED is logged.
+ * closed, and SENSOR_DISCONNECTED is logged with the client's gap totals.
+ *
+ * Each reading's seq is checked against the next one expected from that
+ * client (0 for its first reading; one connection is one sensor process, and
+ * a restarted sensor reconnects and starts again at 0). A forward skip is
+ * logged as SEQ_GAP with the missing range and counted; the reading is still
+ * stored. A seq that goes backwards (a duplicate or a confused sender) is
+ * BAD_MSG reason=seq_regress and dropped.
  *
  * Exit codes:
  *   0  clean exit (SIGTERM/SIGINT)
  *   1  runtime failure (socket, CSV, epoll or timer could not be set up)
  *   2  usage error
  *
- * Not yet: sequence-gap checks, analysis, hub heartbeats, batched store
+ * Not yet: analysis, hub heartbeats, batched store
  * writes (their flushes will run from on_tick()).
  */
 
@@ -72,6 +79,9 @@ struct client {
     uint32_t sensor_id; /* 0 until the first valid reading or heartbeat */
     int64_t last_rx_ns; /* CLOCK_MONOTONIC of accept or last message */
     bool stale;         /* HEARTBEAT_MISSED logged, not yet recovered */
+    uint32_t next_seq;  /* seq expected in the next reading */
+    uint32_t seq_gaps;  /* SEQ_GAP events on this connection */
+    uint64_t seq_missed; /* readings skipped over, summed across gaps */
 };
 
 static volatile sig_atomic_t stop_requested;
@@ -125,7 +135,8 @@ static const char *client_name(const struct client *c)
 
 static void drop_client(int epfd, struct client *c)
 {
-    log_info(EV_SENSOR_DISCONNECTED, "sensor=%s fd=%d", client_name(c), c->fd);
+    log_info(EV_SENSOR_DISCONNECTED, "sensor=%s fd=%d seq_gaps=%u seq_missed=%llu",
+             client_name(c), c->fd, c->seq_gaps, (unsigned long long)c->seq_missed);
     if (epoll_ctl(epfd, EPOLL_CTL_DEL, c->fd, NULL) < 0)
         log_warn(EV_SYSCALL_FAIL, "op=epoll_ctl_del fd=%d err=%s", c->fd, strerror(errno));
     if (sock_close(c->fd) < 0)
@@ -156,6 +167,28 @@ static void accept_client(int epfd, int listen_fd, struct client *clients)
     log_warn(EV_CONNECT, "fd=%d rejected=too_many_clients max=%d", fd, HUB_MAX_CLIENTS);
 reject:
     (void)sock_close(fd);
+}
+
+/* Check a reading's seq against the next one expected. Logs and counts a
+ * forward gap (the reading is still good). Returns false if seq went
+ * backwards, in which case the reading must be dropped. */
+static bool check_seq(struct client *c, uint32_t seq)
+{
+    if (seq < c->next_seq) {
+        log_warn(EV_BAD_MSG, "from=%s reason=seq_regress expected=%u got=%u",
+                 client_name(c), c->next_seq, seq);
+        return false;
+    }
+    if (seq > c->next_seq) {
+        uint32_t count = seq - c->next_seq;
+        c->seq_gaps++;
+        c->seq_missed += count;
+        log_warn(EV_SEQ_GAP, "sensor=%s expected=%u got=%u missing=%u-%u count=%u total=%llu",
+                 client_name(c), c->next_seq, seq, c->next_seq, seq - 1, count,
+                 (unsigned long long)c->seq_missed);
+    }
+    c->next_seq = seq + 1;
+    return true;
 }
 
 static void handle_client(int epfd, struct client *c, int store_fd)
@@ -215,6 +248,8 @@ static void handle_client(int epfd, struct client *c, int store_fd)
         return;
 
     const struct msg_reading *r = &m.u.reading;
+    if (!check_seq(c, r->seq))
+        return;
     rc = store_append(store_fd, r);
     if (rc < 0)
         log_error(EV_STORE_ERROR, "sensor=%s seq=%u err=%s",
