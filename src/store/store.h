@@ -37,6 +37,11 @@
  * logged as STORE_ERROR reason=backpressure, and again with recovered=1 and
  * the drop count once a hand-off succeeds.
  *
+ * Row identity: (sensor, seq). After a hub restart, sensors replay their
+ * recent readings, so the same (sensor, seq) can appear twice; readers must
+ * treat later copies as duplicates. Startup recovery (not yet implemented)
+ * will drop replayed readings that are already stored.
+ *
  * Not yet: fsync policy, daily files, retention, recovery.
  */
 

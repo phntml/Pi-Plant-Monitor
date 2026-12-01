@@ -42,8 +42,13 @@
  * closed, and SENSOR_DISCONNECTED is logged with the client's gap totals.
  *
  * Each reading's seq is checked against the next one expected from that
- * client (0 for its first reading; one connection is one sensor process, and
- * a restarted sensor reconnects and starts again at 0). A forward skip is
+ * client. The first reading on a connection sets the starting point: a
+ * restarted sensor starts again at 0, while a sensor reconnecting after a
+ * hub restart continues its sequence, beginning with a replay of its recent
+ * readings (see sensor_loop.h). Some of those may already be in the CSV from
+ * before the restart, so readers must treat (sensor, seq) as a row's
+ * identity; store startup recovery (not yet implemented) will drop replayed
+ * readings that are already stored. After the first reading, a forward skip is
  * logged as SEQ_GAP with the missing range and counted; the reading is still
  * stored. A seq that goes backwards (a duplicate or a confused sender) is
  * BAD_MSG reason=seq_regress and dropped.
@@ -84,6 +89,7 @@ struct client {
     uint32_t sensor_id; /* 0 until the first valid reading or heartbeat */
     int64_t last_rx_ns; /* CLOCK_MONOTONIC of accept or last message */
     bool stale;         /* HEARTBEAT_MISSED logged, not yet recovered */
+    bool seq_started;   /* a reading has set next_seq on this connection */
     uint32_t next_seq;  /* seq expected in the next reading */
     uint32_t seq_gaps;  /* SEQ_GAP events on this connection */
     uint64_t seq_missed; /* readings skipped over, summed across gaps */
@@ -179,6 +185,11 @@ reject:
  * backwards, in which case the reading must be dropped. */
 static bool check_seq(struct client *c, uint32_t seq)
 {
+    if (!c->seq_started) { /* first reading on this connection sets the start */
+        c->seq_started = true;
+        c->next_seq = seq + 1;
+        return true;
+    }
     if (seq < c->next_seq) {
         log_warn(EV_BAD_MSG, "from=%s reason=seq_regress expected=%u got=%u",
                  client_name(c), c->next_seq, seq);

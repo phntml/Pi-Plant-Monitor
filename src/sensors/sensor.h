@@ -21,11 +21,16 @@
  * socket and backend are closed, SENSOR_EXIT is logged (code=, reason=,
  * sig=), STOP is logged last, and the process exits 0 with only the
  * standard descriptors open. Every other exit also logs SENSOR_EXIT, with
- * reason=count, disconnect or error.
+ * reason=count or error.
+ *
+ * Hub loss: the first connect must succeed (else exit 1). After that a lost
+ * hub is never fatal: HUB_LOST is logged, sampling continues, the socket is
+ * retried with backoff (100 ms doubling to 5 s), and on reconnect the recent
+ * readings are replayed and HUB_RECONNECTED is logged (see sensor_loop.h).
  *
  * Exit codes:
  *   0  clean exit (--count reached, or SIGTERM/SIGINT)
- *   1  runtime failure (backend init, hub connect/send, hub disconnected)
+ *   1  runtime failure (backend init, first hub connect, send error)
  *   2  usage error (unknown option or bad value)
  */
 

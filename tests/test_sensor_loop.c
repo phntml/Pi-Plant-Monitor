@@ -158,7 +158,7 @@ static void run_loop(struct run *out, const struct sensor_loop_cfg *cfg_in,
         }
 
         struct sensor_loop_stats st;
-        int rc = sensor_loop(&cfg, &b, sv[1], &st);
+        int rc = sensor_loop(&cfg, &b, &sv[1], &st);
         int code = rc == 0 ? CHILD_OK : rc == SOCK_DISCONNECTED ? CHILD_DISCONNECTED : CHILD_ERROR;
         if (write(stats_pipe[1], &st, sizeof st) != (ssize_t)sizeof st)
             code = CHILD_ERROR;
@@ -406,13 +406,13 @@ static void test_bad_cfg(void)
     struct sensor_loop_cfg cfg = {
         .kind = SENSOR_LIGHT, .period_ns = 0, .heartbeat_ns = 10 * MS,
     };
-    assert(sensor_loop(&cfg, &b, -1, &st) == -EINVAL);
+    assert(sensor_loop(&cfg, &b, &(int){ -1 }, &st) == -EINVAL);
     cfg.period_ns = 10 * MS;
     cfg.heartbeat_ns = -1;
-    assert(sensor_loop(&cfg, &b, -1, &st) == -EINVAL);
+    assert(sensor_loop(&cfg, &b, &(int){ -1 }, &st) == -EINVAL);
     cfg.heartbeat_ns = 10 * MS;
     cfg.kind = (enum sensor_kind)7;
-    assert(sensor_loop(&cfg, &b, -1, &st) == -EINVAL);
+    assert(sensor_loop(&cfg, &b, &(int){ -1 }, &st) == -EINVAL);
     assert(st.readings == 0 && st.heartbeats == 0);
 }
 

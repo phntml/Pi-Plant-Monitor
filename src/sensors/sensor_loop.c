@@ -3,6 +3,7 @@
 #include "sensor_loop.h"
 
 #include <errno.h>
+#include <stdbool.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -64,39 +65,140 @@ static int send_heartbeat(const struct sensor_loop_cfg *cfg, int fd, pid_t pid,
     return rc;
 }
 
-static int send_reading(const struct sensor_loop_cfg *cfg, struct backend *b, int fd,
-                        struct sensor_loop_stats *st)
+/* The last SENSOR_RING_LEN readings taken, oldest at head. */
+struct ring {
+    struct msg_reading r[SENSOR_RING_LEN];
+    uint32_t head;
+    uint32_t count;
+};
+
+static void ring_push(struct ring *rg, const struct msg_reading *r)
+{
+    rg->r[(rg->head + rg->count) % SENSOR_RING_LEN] = *r;
+    if (rg->count < SENSOR_RING_LEN)
+        rg->count++;
+    else
+        rg->head = (rg->head + 1) % SENSOR_RING_LEN;
+}
+
+/* Connection state toward the hub. */
+struct link {
+    int *fd;
+    bool down;            /* HUB_LOST logged, not yet reconnected */
+    int64_t lost_at;      /* CLOCK_MONOTONIC when the hub was lost */
+    int64_t retry_ns;     /* delay before the next attempt */
+    int64_t reconnect_at; /* CLOCK_MONOTONIC of the next attempt */
+    uint32_t attempts;    /* connect attempts this outage */
+    uint32_t taken_down;  /* readings taken this outage */
+};
+
+/* Sample the backend into m, stamping it with the next seq. */
+static int take_reading(const struct sensor_loop_cfg *cfg, struct backend *b,
+                        struct sensor_loop_stats *st, struct msg *m)
 {
     struct backend_reading r = backend_read(b);
 
-    struct msg m;
-    memset(&m, 0, sizeof m);
-    m.type = MSG_READING;
-    m.u.reading.sensor_id = (uint32_t)cfg->kind;
-    m.u.reading.seq = st->readings;
-    int rc = now_ns(CLOCK_REALTIME, &m.u.reading.timestamp_ns);
+    memset(m, 0, sizeof *m);
+    m->type = MSG_READING;
+    m->u.reading.sensor_id = (uint32_t)cfg->kind;
+    m->u.reading.seq = st->readings;
+    int rc = now_ns(CLOCK_REALTIME, &m->u.reading.timestamp_ns);
     if (rc == 0)
-        rc = now_ns(CLOCK_MONOTONIC, &m.u.reading.mono_ns);
+        rc = now_ns(CLOCK_MONOTONIC, &m->u.reading.mono_ns);
     if (rc < 0) {
         log_error(EV_SYSCALL_FAIL, "op=clock_gettime err=%s", strerror(-rc));
         return rc;
     }
     if (b->ops != NULL && b->ops->simulated)
-        m.u.reading.flags |= MSG_FLAG_SIMULATED;
+        m->u.reading.flags |= MSG_FLAG_SIMULATED;
     if (r.status == BACKEND_OK) {
-        m.u.reading.value = r.value;
+        m->u.reading.value = r.value;
     } else {
-        m.u.reading.flags |= MSG_FLAG_SENSOR_ERROR;
+        m->u.reading.flags |= MSG_FLAG_SENSOR_ERROR;
         log_warn(EV_SENSOR_ERROR, "op=read seq=%u err=%s", st->readings, strerror(r.err));
     }
-
-    rc = sock_send(fd, &m);
-    if (rc == 0)
-        st->readings++;
-    return rc;
+    st->readings++;
+    return 0;
 }
 
-int sensor_loop(const struct sensor_loop_cfg *cfg, struct backend *b, int fd,
+/* Schedule the next reconnect attempt, doubling the delay up to the cap. */
+static void backoff(struct link *ln, int64_t now)
+{
+    ln->retry_ns *= 2;
+    if (ln->retry_ns > SENSOR_RETRY_MAX_NS)
+        ln->retry_ns = SENSOR_RETRY_MAX_NS;
+    ln->reconnect_at = now + ln->retry_ns;
+}
+
+/*
+ * Filter a send result: a lost hub with hub_path set closes the socket,
+ * logs HUB_LOST and schedules the first reconnect, then reports success
+ * so the loop keeps sampling. Anything else passes through.
+ */
+static int on_send(const struct sensor_loop_cfg *cfg, struct link *ln,
+                   struct sensor_loop_stats *st, int rc, int64_t now)
+{
+    if (rc != SOCK_DISCONNECTED || cfg->hub_path == NULL)
+        return rc;
+    sock_close(*ln->fd); /* logs its own error; the fd is released either way */
+    *ln->fd = -1;
+    ln->down = true;
+    ln->lost_at = now;
+    ln->retry_ns = SENSOR_RETRY_MIN_NS;
+    ln->reconnect_at = now + ln->retry_ns;
+    ln->attempts = 0;
+    ln->taken_down = 0;
+    st->hub_lost++;
+    log_warn(EV_HUB_LOST, "socket=%s seq=%u retry_ms=%lld", cfg->hub_path, st->readings,
+             (long long)(SENSOR_RETRY_MIN_NS / 1000000));
+    return 0;
+}
+
+/*
+ * One reconnect attempt: connect, send a heartbeat, replay the ring. On any
+ * disconnect along the way, back off and stay down. Returns 0 or -errno.
+ */
+static int try_reconnect(const struct sensor_loop_cfg *cfg, struct link *ln,
+                         const struct ring *rg, pid_t pid, struct sensor_loop_stats *st,
+                         int64_t now)
+{
+    ln->attempts++;
+    int fd = sock_connect(cfg->hub_path); /* logs its own failure */
+    if (fd < 0) {
+        backoff(ln, now);
+        return 0;
+    }
+
+    int rc = send_heartbeat(cfg, fd, pid, st);
+    for (uint32_t i = 0; rc == 0 && i < rg->count; i++) {
+        struct msg m;
+        memset(&m, 0, sizeof m);
+        m.type = MSG_READING;
+        m.u.reading = rg->r[(rg->head + i) % SENSOR_RING_LEN];
+        rc = sock_send(fd, &m);
+    }
+    if (rc != 0) {
+        sock_close(fd);
+        if (rc != SOCK_DISCONNECTED)
+            return rc;
+        backoff(ln, now);
+        return 0;
+    }
+
+    *ln->fd = fd;
+    ln->down = false;
+    uint32_t dropped = ln->taken_down > rg->count ? ln->taken_down - rg->count : 0;
+    st->reconnects++;
+    st->replayed += rg->count;
+    st->dropped += dropped;
+    log_info(EV_HUB_RECONNECTED,
+             "socket=%s attempts=%u down_ms=%lld replayed=%u first_seq=%u dropped=%u",
+             cfg->hub_path, ln->attempts, (long long)((now - ln->lost_at) / 1000000),
+             rg->count, rg->count ? rg->r[rg->head].seq : st->readings, dropped);
+    return 0;
+}
+
+int sensor_loop(const struct sensor_loop_cfg *cfg, struct backend *b, int *fd,
                 struct sensor_loop_stats *st)
 {
     memset(st, 0, sizeof *st);
@@ -111,8 +213,11 @@ int sensor_loop(const struct sensor_loop_cfg *cfg, struct backend *b, int fd,
         return rc;
     }
 
+    struct ring ring = { .count = 0 }; /* 2.5 KiB, fixed: no allocation */
+    struct link ln = { .fd = fd };
+
     /* First heartbeat right away, so liveness never waits on a sample. */
-    rc = send_heartbeat(cfg, fd, pid, st);
+    rc = on_send(cfg, &ln, st, send_heartbeat(cfg, *fd, pid, st), t0);
     if (rc != 0)
         return rc;
     uint64_t k = 0; /* next sample tick */
@@ -124,7 +229,8 @@ int sensor_loop(const struct sensor_loop_cfg *cfg, struct backend *b, int fd,
 
         int64_t sample_at = t0 + (int64_t)k * cfg->period_ns;
         int64_t beat_at = t0 + (int64_t)j * cfg->heartbeat_ns;
-        rc = sleep_until(sample_at < beat_at ? sample_at : beat_at);
+        int64_t other_at = ln.down ? ln.reconnect_at : beat_at;
+        rc = sleep_until(sample_at < other_at ? sample_at : other_at);
         if (rc == -EINTR)
             continue; /* re-check *stop; deadlines are unchanged */
         if (rc < 0) {
@@ -138,10 +244,24 @@ int sensor_loop(const struct sensor_loop_cfg *cfg, struct backend *b, int fd,
             return rc;
         }
 
-        if (now >= sample_at) {
-            rc = send_reading(cfg, b, fd, st);
+        if (ln.down && now >= ln.reconnect_at) {
+            rc = try_reconnect(cfg, &ln, &ring, pid, st, now);
             if (rc != 0)
                 return rc;
+        }
+
+        if (now >= sample_at) {
+            struct msg m;
+            if ((rc = take_reading(cfg, b, st, &m)) < 0)
+                return rc;
+            ring_push(&ring, &m.u.reading);
+            if (ln.down) {
+                ln.taken_down++;
+            } else {
+                rc = on_send(cfg, &ln, st, sock_send(*fd, &m), now);
+                if (rc != 0)
+                    return rc;
+            }
             if (cfg->count != 0 && st->readings >= cfg->count)
                 return 0;
 
@@ -163,9 +283,11 @@ int sensor_loop(const struct sensor_loop_cfg *cfg, struct backend *b, int fd,
         }
 
         if (now >= beat_at) {
-            rc = send_heartbeat(cfg, fd, pid, st);
-            if (rc != 0)
-                return rc;
+            if (!ln.down) {
+                rc = on_send(cfg, &ln, st, send_heartbeat(cfg, *fd, pid, st), now);
+                if (rc != 0)
+                    return rc;
+            }
             int64_t after;
             if ((rc = now_ns(CLOCK_MONOTONIC, &after)) < 0) {
                 log_error(EV_SYSCALL_FAIL, "op=clock_gettime err=%s", strerror(-rc));

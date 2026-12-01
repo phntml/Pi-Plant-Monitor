@@ -67,7 +67,9 @@ enum log_level {
     X(SAMPLE_OVERRUN)   /* sensor missed sample ticks; skipped, no burst */ \
     X(SENSOR_EXIT)      /* sensor process exiting; code= and reason= */ \
     X(SENSOR_DISCONNECTED) /* hub dropped a sensor client */ \
-    X(SEQ_GAP)          /* hub saw a skip in a sensor's reading seq */
+    X(SEQ_GAP)          /* hub saw a skip in a sensor's reading seq */ \
+    X(HUB_LOST)         /* sensor lost its hub connection; retrying */ \
+    X(HUB_RECONNECTED)  /* sensor reconnected and replayed its buffer */
 
 #define LOG_EVENT_ENUM_(name) EV_##name,
 enum log_ev {

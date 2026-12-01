@@ -188,14 +188,10 @@ int sensor_main(enum sensor_kind kind, int argc, char **argv)
         .heartbeat_ns = (int64_t)heartbeat_ms * 1000000LL,
         .count        = (uint32_t)count,
         .stop         = &stop_requested,
+        .hub_path     = socket_path, /* a lost hub is retried, never fatal */
     };
-    rc = sensor_loop(&cfg, &b, fd, &stats);
-    if (rc == SOCK_DISCONNECTED) {
-        log_error(EV_DISCONNECT, "socket=%s readings=%u", socket_path, stats.readings);
-        reason = "disconnect";
-        goto cleanup;
-    }
-    if (rc < 0) {
+    rc = sensor_loop(&cfg, &b, &fd, &stats);
+    if (rc != 0) {
         log_error(EV_SYSCALL_FAIL, "op=sensor_loop readings=%u err=%s",
                   stats.readings, strerror(-rc));
         goto cleanup;
@@ -222,11 +218,13 @@ cleanup:
     }
     /* Everything is released; record why we are leaving. */
     log_event(exit_code == EXIT_OK ? LOG_LEVEL_INFO : LOG_LEVEL_ERROR, EV_SENSOR_EXIT,
-              "code=%d reason=%s%s%s readings=%u heartbeats=%u", exit_code, reason,
+              "code=%d reason=%s%s%s readings=%u heartbeats=%u lost=%u reconnects=%u",
+              exit_code, reason,
               stop_requested ? " sig=" : "", stop_requested ? sig_name(stop_requested) : "",
-              stats.readings, stats.heartbeats);
+              stats.readings, stats.heartbeats, stats.hub_lost, stats.reconnects);
     if (exit_code == EXIT_OK)
-        log_info(EV_STOP, "readings=%u heartbeats=%u missed=%llu", stats.readings,
-                 stats.heartbeats, (unsigned long long)stats.missed_ticks);
+        log_info(EV_STOP, "readings=%u heartbeats=%u missed=%llu lost=%u reconnects=%u",
+                 stats.readings, stats.heartbeats, (unsigned long long)stats.missed_ticks,
+                 stats.hub_lost, stats.reconnects);
     return exit_code;
 }

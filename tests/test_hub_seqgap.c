@@ -23,8 +23,10 @@
  *      9 -> SEQ_GAP missing=8-8; then 5 -> BAD_MSG reason=seq_regress;
  *      on close, SENSOR_DISCONNECTED reports seq_gaps=2 seq_missed=4;
  *   3. client C (light, a restarted sensor) starts again at 0: no gap;
- *   4. SIGTERM -> clean STOP, exit 0;
- *   5. the CSV holds every reading except the regressed one.
+ *   4. client D (light, a sensor reconnecting after a hub restart) starts
+ *      mid-sequence at 40, 41, 42: the first reading sets the start, no gap;
+ *   5. SIGTERM -> clean STOP, exit 0;
+ *   6. the CSV holds every reading except the regressed one.
  */
 
 static char bindir[512];
@@ -239,7 +241,18 @@ int main(int argc, char **argv)
     assert(close(c) == 0);
     wait_disconnect(hub_err, "light", 0, 0);
 
-    /* 4. Clean shutdown. */
+    /* 4. A reconnecting sensor continues its sequence: no gap. */
+    int d = sock_connect(sock);
+    assert(d >= 0);
+    wait_for(hub_err, "] CONNECT ", 1, "SEQ_GAP");
+    for (uint32_t s = 40; s < 43; s++)
+        send_reading(d, SENSOR_LIGHT, s);
+    const unsigned l4[] = { 0, 1, 2, 6, 7, 9, 0, 1, 40, 41, 42 };
+    wait_rows(10, l4, 11);
+    assert(close(d) == 0);
+    wait_disconnect(hub_err, "light", 0, 0);
+
+    /* 5. Clean shutdown. */
     assert(kill(hub, SIGTERM) == 0);
     wait_for(hub_err, "] STOP", 1, "SEQ_GAP");
     assert(fclose(hub_err) == 0);
@@ -248,8 +261,8 @@ int main(int argc, char **argv)
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     assert(access(sock, F_OK) != 0);
 
-    /* 5. Every reading but the regressed one was stored. */
-    wait_rows(10, l3, 8);
+    /* 6. Every reading but the regressed one was stored. */
+    wait_rows(10, l4, 11);
 
     char csv[64];
     assert(snprintf(csv, sizeof csv, "%s/r.csv", tmpdir) < (int)sizeof csv);
