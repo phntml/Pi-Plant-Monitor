@@ -1,13 +1,17 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE /* F_SETPIPE_SZ */
 #undef NDEBUG
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
+#include "log.h"
 #include "msg.h"
 #include "store.h"
 
@@ -118,10 +122,232 @@ static void test_open_append(void)
     assert(rmdir(dir) == 0);
 }
 
+static void sleep_ms(long ms)
+{
+    struct timespec ts = { .tv_sec = ms / 1000, .tv_nsec = (ms % 1000) * 1000000L };
+    while (nanosleep(&ts, &ts) < 0)
+        ;
+}
+
+static off_t file_size(const char *path)
+{
+    struct stat st;
+    assert(stat(path, &st) == 0);
+    return st.st_size;
+}
+
+/* Read the whole file into a malloc'd, NUL-terminated buffer. */
+static char *slurp(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    assert(f != NULL);
+    size_t cap = 4096, len = 0;
+    char *buf = malloc(cap);
+    assert(buf != NULL);
+    size_t n;
+    while ((n = fread(buf + len, 1, cap - len - 1, f)) > 0) {
+        len += n;
+        if (cap - len - 1 == 0) {
+            cap *= 2;
+            buf = realloc(buf, cap);
+            assert(buf != NULL);
+        }
+    }
+    assert(!ferror(f));
+    assert(fclose(f) == 0);
+    buf[len] = '\0';
+    return buf;
+}
+
+/* Expected file contents: header + rows light 0..n-1. */
+static char *expected_rows(uint32_t n)
+{
+    size_t cap = sizeof STORE_HEADER + (size_t)n * STORE_ROW_MAX;
+    char *buf = malloc(cap);
+    assert(buf != NULL);
+    size_t len = sizeof STORE_HEADER - 1;
+    memcpy(buf, STORE_HEADER, len);
+    for (uint32_t i = 0; i < n; i++) {
+        struct msg_reading r = reading(SENSOR_LIGHT, i, i, MSG_FLAG_SIMULATED);
+        int k = store_format_row(buf + len, cap - len, &r);
+        assert(k > 0);
+        len += (size_t)k;
+    }
+    return buf;
+}
+
+/*
+ * Rows stay in the fixed buffer until it has no room for the next one; that
+ * row triggers an early flush, logged as STORE_FLUSH reason=full. Shutdown
+ * writes the rest.
+ */
+static void test_batch(void)
+{
+    char dir[] = "/tmp/test_store_batch-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char csv[64], logp[64];
+    assert(snprintf(csv, sizeof csv, "%s/r.csv", dir) < (int)sizeof csv);
+    assert(snprintf(logp, sizeof logp, "%s/log", dir) < (int)sizeof logp);
+    assert(log_open(logp, "test_store") == 0);
+
+    static struct store s;
+    assert(store_init(&s, csv) == 0);
+
+    /* Fill the buffer exactly as far as it goes. */
+    size_t used = 0;
+    uint32_t seq = 0;
+    for (;;) {
+        struct msg_reading r = reading(SENSOR_LIGHT, seq, seq, MSG_FLAG_SIMULATED);
+        char row[STORE_ROW_MAX];
+        int n = store_format_row(row, sizeof row, &r);
+        assert(n > 0);
+        if (used + (size_t)n > STORE_BATCH_BYTES)
+            break;
+        assert(store_put(&s, &r) == 0);
+        used += (size_t)n;
+        seq++;
+    }
+    assert(seq >= STORE_BATCH_ROWS);
+    sleep_ms(50);
+    assert(file_size(csv) == (off_t)(sizeof STORE_HEADER - 1)); /* nothing flushed yet */
+
+    /* One more row: no room, so the full buffer is flushed early. */
+    struct msg_reading r = reading(SENSOR_LIGHT, seq, seq, MSG_FLAG_SIMULATED);
+    assert(store_put(&s, &r) == 0);
+    seq++;
+    off_t want = (off_t)(sizeof STORE_HEADER - 1 + used);
+    for (int i = 0; i < 200 && file_size(csv) != want; i++)
+        sleep_ms(10);
+    assert(file_size(csv) == want);
+
+    char *log = slurp(logp);
+    assert(strstr(log, " STORE_FLUSH reason=full ") != NULL);
+    free(log);
+
+    /* Shutdown writes the row still buffered. */
+    assert(store_shutdown(&s) == 0);
+    assert(log_close() == 0);
+
+    char *got = slurp(csv), *exp = expected_rows(seq);
+    assert(strcmp(got, exp) == 0);
+    free(got);
+    free(exp);
+
+    assert(unlink(csv) == 0);
+    assert(unlink(logp) == 0);
+    assert(rmdir(dir) == 0);
+}
+
+struct drain {
+    int fd;
+    char *buf;
+    size_t len, cap;
+};
+
+/* Read the FIFO until EOF (the store closed its end). */
+static void *drain_main(void *arg)
+{
+    struct drain *d = arg;
+    for (;;) {
+        if (d->cap - d->len < 4096) {
+            d->cap *= 2;
+            d->buf = realloc(d->buf, d->cap);
+            assert(d->buf != NULL);
+        }
+        ssize_t n = read(d->fd, d->buf + d->len, d->cap - d->len - 1);
+        assert(n >= 0);
+        if (n == 0)
+            break;
+        d->len += (size_t)n;
+    }
+    d->buf[d->len] = '\0';
+    return NULL;
+}
+
+/*
+ * With the writer stuck on a full pipe, filling the second buffer makes
+ * store_put drop the row and return -ENOBUFS right away instead of
+ * blocking; the episode is logged. Once the pipe drains, every row that was
+ * accepted is written, in order.
+ */
+static void test_backpressure(void)
+{
+    char dir[] = "/tmp/test_store_bp-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char fifo[64], logp[64];
+    assert(snprintf(fifo, sizeof fifo, "%s/r.csv", dir) < (int)sizeof fifo);
+    assert(snprintf(logp, sizeof logp, "%s/log", dir) < (int)sizeof logp);
+    assert(mkfifo(fifo, 0600) == 0);
+    int rd = open(fifo, O_RDONLY | O_NONBLOCK); /* so store_open doesn't block */
+    assert(rd >= 0);
+    assert(fcntl(rd, F_SETPIPE_SZ, 4096) >= 0);
+    assert(log_open(logp, "test_store") == 0);
+
+    static struct store s;
+    assert(store_init(&s, fifo) == 0);
+
+    uint32_t accepted = 0;
+    int rc = 0;
+    for (int i = 0; i < 10000; i++) {
+        struct msg_reading r = reading(SENSOR_LIGHT, accepted, accepted, MSG_FLAG_SIMULATED);
+        struct timespec t0, t1;
+        assert(clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
+        rc = store_put(&s, &r);
+        assert(clock_gettime(CLOCK_MONOTONIC, &t1) == 0);
+        long ms = (t1.tv_sec - t0.tv_sec) * 1000L + (t1.tv_nsec - t0.tv_nsec) / 1000000L;
+        assert(ms < 100); /* never waits on the stuck writer */
+        if (rc != 0)
+            break;
+        accepted++;
+    }
+    assert(rc == -ENOBUFS);
+    /* More than one buffer's worth was accepted, at most two. */
+    assert(accepted > STORE_BATCH_BYTES / STORE_ROW_MAX);
+    assert(accepted <= 2 * STORE_BATCH_BYTES / 40);
+
+    /* Further rows are dropped too, and the episode is logged once. */
+    struct msg_reading r = reading(SENSOR_LIGHT, accepted, accepted, MSG_FLAG_SIMULATED);
+    assert(store_put(&s, &r) == -ENOBUFS);
+    char *log = slurp(logp);
+    char *first = strstr(log, " STORE_ERROR reason=backpressure ");
+    assert(first != NULL);
+    assert(strstr(first + 1, " STORE_ERROR reason=backpressure ") == NULL);
+    assert(strstr(log, " STORE_FLUSH reason=full ") != NULL);
+    free(log);
+
+    /* Drain the pipe and shut down: every accepted row arrives, in order. */
+    int fl = fcntl(rd, F_GETFL);
+    assert(fl >= 0 && fcntl(rd, F_SETFL, fl & ~O_NONBLOCK) == 0);
+    struct drain d = { .fd = rd, .cap = 8192 };
+    d.buf = malloc(d.cap);
+    assert(d.buf != NULL);
+    pthread_t t;
+    assert(pthread_create(&t, NULL, drain_main, &d) == 0);
+    assert(store_shutdown(&s) == 0);
+    assert(pthread_join(t, NULL) == 0);
+    assert(log_close() == 0);
+
+    char *exp = expected_rows(accepted);
+    assert(strcmp(d.buf, exp) == 0);
+    free(exp);
+    free(d.buf);
+
+    log = slurp(logp);
+    assert(strstr(log, "reason=backpressure recovered=1 dropped=2") != NULL);
+    free(log);
+
+    assert(close(rd) == 0);
+    assert(unlink(fifo) == 0);
+    assert(unlink(logp) == 0);
+    assert(rmdir(dir) == 0);
+}
+
 int main(void)
 {
     test_format();
     test_open_append();
+    test_batch();
+    test_backpressure();
     printf("test_store: all asserts passed\n");
     return 0;
 }

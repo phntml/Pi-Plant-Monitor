@@ -48,13 +48,18 @@
  * stored. A seq that goes backwards (a duplicate or a confused sender) is
  * BAD_MSG reason=seq_regress and dropped.
  *
+ * Valid readings from every sensor go to one batched store (see store.h):
+ * the epoll thread only copies the formatted row into a fixed buffer, and a
+ * writer thread does the disk write. Each tick hands the buffer off, so the
+ * CSV lags by at most one tick, and a slow disk never stalls receiving. All
+ * buffered rows are written before the hub exits.
+ *
  * Exit codes:
  *   0  clean exit (SIGTERM/SIGINT)
  *   1  runtime failure (socket, CSV, epoll or timer could not be set up)
  *   2  usage error
  *
- * Not yet: analysis, hub heartbeats, batched store
- * writes (their flushes will run from on_tick()).
+ * Not yet: analysis, hub heartbeats.
  */
 
 #define EXIT_OK      0
@@ -191,7 +196,7 @@ static bool check_seq(struct client *c, uint32_t seq)
     return true;
 }
 
-static void handle_client(int epfd, struct client *c, int store_fd)
+static void handle_client(int epfd, struct client *c, struct store *store)
 {
     struct msg m;
     int rc = sock_recv(c->fd, &m);
@@ -250,14 +255,14 @@ static void handle_client(int epfd, struct client *c, int store_fd)
     const struct msg_reading *r = &m.u.reading;
     if (!check_seq(c, r->seq))
         return;
-    rc = store_append(store_fd, r);
-    if (rc < 0)
+    rc = store_put(store, r);
+    if (rc < 0 && rc != -ENOBUFS) /* store logs its own drops */
         log_error(EV_STORE_ERROR, "sensor=%s seq=%u err=%s",
                   client_name(c), r->seq, strerror(-rc));
 }
 
-/* Periodic work: staleness checks (and, later, batched store flushes). */
-static void on_tick(int tfd, struct client *clients, int64_t stale_ns)
+/* Periodic work: staleness checks and handing buffered rows to the writer. */
+static void on_tick(int tfd, struct client *clients, int64_t stale_ns, struct store *store)
 {
     uint64_t expirations;
     if (read(tfd, &expirations, sizeof expirations) < 0 && errno != EAGAIN)
@@ -275,6 +280,7 @@ static void on_tick(int tfd, struct client *clients, int64_t stale_ns)
                      client_name(c), c->fd, (long long)(silent / NS_PER_MS));
         }
     }
+    store_flush(store);
 }
 
 int main(int argc, char **argv)
@@ -356,9 +362,11 @@ int main(int argc, char **argv)
         return EXIT_RUNTIME;
     }
 
-    int store_fd = store_open(csv_path);
-    if (store_fd < 0) {
-        log_error(EV_STORE_ERROR, "op=open csv=%s err=%s", csv_path, strerror(-store_fd));
+    /* After the signal mask is set: the writer thread inherits it. */
+    static struct store store;
+    int rc = store_init(&store, csv_path);
+    if (rc < 0) {
+        log_error(EV_STORE_ERROR, "op=open csv=%s err=%s", csv_path, strerror(-rc));
         return EXIT_RUNTIME;
     }
 
@@ -414,12 +422,12 @@ int main(int argc, char **argv)
             else if (tag == TAG_TIMER)
                 tick_ready = true;
             else if (tag < HUB_MAX_CLIENTS && clients[tag].fd >= 0)
-                handle_client(epfd, &clients[tag], store_fd);
+                handle_client(epfd, &clients[tag], &store);
         }
         if (accept_ready)
             accept_client(epfd, listen_fd, clients);
         if (tick_ready)
-            on_tick(tfd, clients, stale_ns);
+            on_tick(tfd, clients, stale_ns, &store);
     }
     log_info(EV_SIGNAL, "stopping");
     exit_code = EXIT_OK;
@@ -441,7 +449,7 @@ cleanup:
             exit_code = EXIT_RUNTIME;
         }
     }
-    int rc = store_close(store_fd);
+    rc = store_shutdown(&store);
     if (rc < 0) {
         log_error(EV_STORE_ERROR, "op=close csv=%s err=%s", csv_path, strerror(-rc));
         exit_code = EXIT_RUNTIME;

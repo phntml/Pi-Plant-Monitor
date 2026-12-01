@@ -2,7 +2,8 @@ CC      ?= cc
 AR      ?= ar
 ARFLAGS := rcs
 
-CFLAGS   := -std=c17 -Wall -Wextra -Werror -Wvla
+CFLAGS   := -std=c17 -Wall -Wextra -Werror -Wvla -pthread
+LDFLAGS  += -pthread
 DEPFLAGS := -MMD -MP
 CPPFLAGS := -Isrc/common -Isrc/sensors -Isrc/store
 
