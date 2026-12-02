@@ -59,6 +59,7 @@ static int send_heartbeat(const struct sensor_loop_cfg *cfg, int fd, pid_t pid,
     m.u.heartbeat.pid = (int32_t)pid;
     m.u.heartbeat.reading_count = st->readings;
     m.u.heartbeat.sensor_id = (uint32_t)cfg->kind;
+    m.u.heartbeat.period_ms = (uint32_t)(cfg->period_ns / 1000000);
     int rc = sock_send(fd, &m);
     if (rc == 0)
         st->heartbeats++;

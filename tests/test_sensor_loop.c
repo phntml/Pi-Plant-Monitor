@@ -310,6 +310,7 @@ static void test_heartbeats(void)
         assert(m->type == MSG_HEARTBEAT);
         assert(m->u.heartbeat.pid == (int32_t)run.pid);
         assert(m->u.heartbeat.sensor_id == SENSOR_LIGHT);
+        assert(m->u.heartbeat.period_ms == 100);
         /* Counts exactly the readings already sent (same ordered socket). */
         assert(m->u.heartbeat.reading_count == readings_seen);
         if (readings_seen == 1)

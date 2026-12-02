@@ -18,8 +18,6 @@
 #define EXIT_RUNTIME 1
 #define EXIT_USAGE   2
 
-#define PERIOD_MS_LIGHT 1000UL
-#define PERIOD_MS_SOIL  10000UL
 #define HEARTBEAT_MS    2000UL /* design doc: heartbeats every 2 s */
 #define MS_MAX          (24UL * 3600 * 1000)
 

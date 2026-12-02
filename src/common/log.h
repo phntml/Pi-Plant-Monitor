@@ -69,7 +69,9 @@ enum log_level {
     X(SENSOR_DISCONNECTED) /* hub dropped a sensor client */ \
     X(SEQ_GAP)          /* hub saw a skip in a sensor's reading seq */ \
     X(HUB_LOST)         /* sensor lost its hub connection; retrying */ \
-    X(HUB_RECONNECTED)  /* sensor reconnected and replayed its buffer */
+    X(HUB_RECONNECTED)  /* sensor reconnected and replayed its buffer */ \
+    X(SENSOR_STALE)     /* no good reading from a sensor within its timeout */ \
+    X(SENSOR_RECOVERED) /* good readings are back after SENSOR_STALE */
 
 #define LOG_EVENT_ENUM_(name) EV_##name,
 enum log_ev {

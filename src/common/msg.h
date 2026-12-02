@@ -29,6 +29,11 @@ enum sensor_kind {
     SENSOR_SOIL  = 2, /* soil probe via MCP3008, moisture % */
 };
 
+/* Default sample periods. A sensor may run at another rate (--period-ms); its
+ * heartbeats carry the period actually in use. */
+#define PERIOD_MS_LIGHT 1000UL
+#define PERIOD_MS_SOIL  10000UL
+
 /* "light" or "soil"; NULL for any other value. Defined in common.c. */
 const char *sensor_kind_name(uint32_t kind);
 
@@ -54,6 +59,7 @@ struct msg_heartbeat {
     int32_t  pid;           /* sender's getpid() */
     uint32_t reading_count; /* readings sent since the sender started */
     uint32_t sensor_id;     /* enum sensor_kind of the sender */
+    uint32_t period_ms;     /* sender's sample period; 0 = unknown */
 };
 
 struct msg {
@@ -66,7 +72,7 @@ struct msg {
 };
 
 static_assert(sizeof(struct msg_reading) == 40, "msg_reading layout changed");
-static_assert(sizeof(struct msg_heartbeat) == 12, "msg_heartbeat layout changed");
+static_assert(sizeof(struct msg_heartbeat) == 16, "msg_heartbeat layout changed");
 static_assert(sizeof(struct msg) == 48, "msg layout changed");
 static_assert(sizeof(struct msg) <= 512, "msg must fit in one atomic pipe write");
 

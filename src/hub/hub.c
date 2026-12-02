@@ -34,6 +34,14 @@
  * HEARTBEAT_MISSED, and again with recovered=1 when it next speaks. Stale
  * clients are not dropped; restarting sensors is the supervisor's job.
  *
+ * Separately, the hub tracks each sensor (not connection) by its readings. One
+ * with no good reading (no ERROR flag) for its timeout is logged once as
+ * SENSOR_STALE, whether it is silent, gone, or sending only ERROR readings,
+ * and as SENSOR_RECOVERED when a recent good reading arrives. The timeout is
+ * 3 sample periods (at least 3 s), using the period in the sensor's heartbeats
+ * or its default until one arrives. This state outlives connections and starts
+ * with the hub, so a sensor that never connects also goes stale.
+ *
  * Every message is validated before use; a malformed one is logged as
  * BAD_MSG (reason=size|type|sensor_id|sensor_id_mismatch) and dropped, but
  * the connection stays open. A client's sensor_id is latched from its first
@@ -78,6 +86,10 @@
 #define HUB_TICK_MS          1000L
 #define HUB_STALE_MS_DEFAULT 6000L /* 3x the sensors' 2 s heartbeat */
 
+#define STALE_PERIODS        3     /* good readings missed before SENSOR_STALE */
+#define STALE_MIN_MS         3000L /* must stay well above HUB_TICK_MS */
+#define PERIOD_MS_MAX        (24U * 3600 * 1000) /* as the sensors' --period-ms */
+
 /* epoll_event.data.u32 tags; client slots use their index. */
 #define TAG_LISTEN UINT32_C(0xFFFFFFFF)
 #define TAG_TIMER  UINT32_C(0xFFFFFFFE)
@@ -94,6 +106,18 @@ struct client {
     uint32_t seq_gaps;  /* SEQ_GAP events on this connection */
     uint64_t seq_missed; /* readings skipped over, summed across gaps */
 };
+
+/* Per-sensor state, kept across connections. Times are CLOCK_MONOTONIC. */
+struct sensor_health {
+    uint32_t period_ms;        /* from its heartbeats; the default until then */
+    int64_t last_reading_ns;   /* arrival of the last reading; 0 = none yet */
+    int64_t last_heartbeat_ns; /* arrival of the last heartbeat; 0 = none yet */
+    int64_t last_good_ns;      /* newest good reading's sample time, or hub start */
+    bool errors;               /* ERROR readings since the last good one */
+    bool stale;                /* SENSOR_STALE logged, not yet recovered */
+};
+
+static struct sensor_health health[SENSOR_SOIL + 1]; /* by sensor_id; [0] unused */
 
 static volatile sig_atomic_t stop_requested;
 
@@ -207,6 +231,81 @@ static bool check_seq(struct client *c, uint32_t seq)
     return true;
 }
 
+static void health_init(void)
+{
+    int64_t now = mono_ns();
+    health[SENSOR_LIGHT] = (struct sensor_health){
+        .period_ms = PERIOD_MS_LIGHT, .last_good_ns = now };
+    health[SENSOR_SOIL] = (struct sensor_health){
+        .period_ms = PERIOD_MS_SOIL, .last_good_ns = now };
+}
+
+static int64_t health_timeout_ms(const struct sensor_health *h)
+{
+    int64_t ms = (int64_t)h->period_ms * STALE_PERIODS;
+    return ms < STALE_MIN_MS ? STALE_MIN_MS : ms;
+}
+
+/* True if the timeout expires before the next tick: checked once per tick,
+ * this reports a sensor within its timeout rather than up to a tick after. */
+static bool health_overdue(const struct sensor_health *h, int64_t now)
+{
+    return now - h->last_good_ns > (health_timeout_ms(h) - HUB_TICK_MS) * NS_PER_MS;
+}
+
+static void health_heartbeat(const struct msg_heartbeat *hb)
+{
+    struct sensor_health *h = &health[hb->sensor_id];
+    h->last_heartbeat_ns = mono_ns();
+    if (hb->period_ms != 0 && hb->period_ms <= PERIOD_MS_MAX)
+        h->period_ms = hb->period_ms;
+}
+
+static void health_reading(const struct msg_reading *r)
+{
+    struct sensor_health *h = &health[r->sensor_id];
+    int64_t now = mono_ns();
+    h->last_reading_ns = now;
+    if (r->flags & MSG_FLAG_SENSOR_ERROR) {
+        h->errors = true;
+        return;
+    }
+
+    /* Go by sample time: a replayed old reading says nothing about now. */
+    int64_t sampled = r->mono_ns < now ? r->mono_ns : now;
+    if (sampled <= h->last_good_ns)
+        return;
+    int64_t down = now - h->last_good_ns;
+    h->last_good_ns = sampled;
+    h->errors = false;
+    if (h->stale && !health_overdue(h, now)) {
+        h->stale = false;
+        log_info(EV_SENSOR_RECOVERED, "sensor=%s down_ms=%lld",
+                 sensor_kind_name(r->sensor_id), (long long)(down / NS_PER_MS));
+    }
+}
+
+/* Milliseconds since t, or -1 if it never happened. */
+static long long age_ms(int64_t now, int64_t t)
+{
+    return t == 0 ? -1 : (long long)((now - t) / NS_PER_MS);
+}
+
+static void health_check(int64_t now)
+{
+    for (uint32_t id = SENSOR_LIGHT; id <= SENSOR_SOIL; id++) {
+        struct sensor_health *h = &health[id];
+        if (h->stale || !health_overdue(h, now))
+            continue;
+        h->stale = true;
+        log_warn(EV_SENSOR_STALE,
+                 "sensor=%s reason=%s timeout_ms=%lld reading_age_ms=%lld heartbeat_age_ms=%lld",
+                 sensor_kind_name(id), h->errors ? "error" : "silent",
+                 (long long)health_timeout_ms(h), age_ms(now, h->last_reading_ns),
+                 age_ms(now, h->last_heartbeat_ns));
+    }
+}
+
 static void handle_client(int epfd, struct client *c, struct store *store)
 {
     struct msg m;
@@ -260,12 +359,15 @@ static void handle_client(int epfd, struct client *c, struct store *store)
         return;
     }
     c->sensor_id = id;
-    if (m.type == MSG_HEARTBEAT)
+    if (m.type == MSG_HEARTBEAT) {
+        health_heartbeat(&m.u.heartbeat);
         return;
+    }
 
     const struct msg_reading *r = &m.u.reading;
     if (!check_seq(c, r->seq))
         return;
+    health_reading(r);
     rc = store_put(store, r);
     if (rc < 0 && rc != -ENOBUFS) /* store logs its own drops */
         log_error(EV_STORE_ERROR, "sensor=%s seq=%u err=%s",
@@ -291,6 +393,7 @@ static void on_tick(int tfd, struct client *clients, int64_t stale_ns, struct st
                      client_name(c), c->fd, (long long)(silent / NS_PER_MS));
         }
     }
+    health_check(now);
     store_flush(store);
 }
 
@@ -412,6 +515,7 @@ int main(int argc, char **argv)
     }
     if (set_nonblock(listen_fd) < 0 || epoll_add(epfd, listen_fd, TAG_LISTEN) < 0)
         goto cleanup;
+    health_init();
     log_info(EV_START, "socket=%s csv=%s stale_ms=%ld", socket_path, csv_path, stale_ms);
 
     while (!stop_requested) {
