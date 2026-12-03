@@ -1,6 +1,7 @@
 #define _GNU_SOURCE /* F_SETPIPE_SZ */
 #undef NDEBUG
 #include <assert.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -342,12 +343,105 @@ static void test_backpressure(void)
     assert(rmdir(dir) == 0);
 }
 
+#define DAY1_LAST  INT64_C(1795651199999000000) /* 2026-11-25T23:59:59.999Z */
+#define DAY2_FIRST INT64_C(1795651200000000000) /* 2026-11-26T00:00:00.000Z */
+
+static void put_at(struct store *s, uint32_t seq, int64_t ts)
+{
+    struct msg_reading r = reading(SENSOR_LIGHT, seq, 1.0, 0);
+    r.timestamp_ns = ts;
+    assert(store_put(s, &r) == 0);
+}
+
+static void expect_file(const char *dir, const char *name, const char *want)
+{
+    char path[128];
+    assert(snprintf(path, sizeof path, "%s/%s", dir, name) < (int)sizeof path);
+    char *got = slurp(path);
+    assert(strcmp(got, want) == 0);
+    free(got);
+}
+
+/*
+ * Daily files: each row goes to the file of its own UTC date, even when one
+ * batch spans midnight and goes back again, and neither going back to a file
+ * nor restarting the store adds a second header.
+ */
+static void test_daily(void)
+{
+    char tmp[] = "/tmp/test_store_daily-XXXXXX";
+    assert(mkdtemp(tmp) != NULL);
+    char dir[64], bad[64];
+    assert(snprintf(dir, sizeof dir, "%s/readings", tmp) < (int)sizeof dir);
+    assert(snprintf(bad, sizeof bad, "%s/no/readings", tmp) < (int)sizeof bad);
+
+    static struct store s;
+    assert(store_init_daily(&s, bad) == -ENOENT); /* parents are not created */
+
+    assert(store_init_daily(&s, dir) == 0); /* creates dir */
+    put_at(&s, 0, DAY1_LAST);
+    put_at(&s, 1, DAY2_FIRST);
+    put_at(&s, 2, DAY1_LAST); /* e.g. replayed */
+    assert(store_shutdown(&s) == 0);
+
+    assert(store_init_daily(&s, dir) == 0); /* restart: files exist */
+    put_at(&s, 3, DAY1_LAST);
+    put_at(&s, 4, DAY2_FIRST);
+    assert(store_shutdown(&s) == 0);
+
+    expect_file(dir, "2026-11-25.csv", STORE_HEADER
+                "2026-11-25T23:59:59.999Z,5123456789,light,0,1.00,\n"
+                "2026-11-25T23:59:59.999Z,5123456789,light,2,1.00,\n"
+                "2026-11-25T23:59:59.999Z,5123456789,light,3,1.00,\n");
+    expect_file(dir, "2026-11-26.csv", STORE_HEADER
+                "2026-11-26T00:00:00.000Z,5123456789,light,1,1.00,\n"
+                "2026-11-26T00:00:00.000Z,5123456789,light,4,1.00,\n");
+
+    /* A day whose file can't be opened loses only its own rows. */
+    char blocked[128];
+    assert(snprintf(blocked, sizeof blocked, "%s/2026-11-26.csv", dir) < (int)sizeof blocked);
+    assert(unlink(blocked) == 0);
+    assert(mkdir(blocked, 0755) == 0);
+    assert(store_init_daily(&s, dir) == 0);
+    put_at(&s, 5, DAY2_FIRST);
+    put_at(&s, 6, DAY1_LAST);
+    put_at(&s, 7, DAY2_FIRST); /* no file open at shutdown */
+    assert(store_shutdown(&s) == -EISDIR);
+    assert(rmdir(blocked) == 0);
+    expect_file(dir, "2026-11-25.csv", STORE_HEADER
+                "2026-11-25T23:59:59.999Z,5123456789,light,0,1.00,\n"
+                "2026-11-25T23:59:59.999Z,5123456789,light,2,1.00,\n"
+                "2026-11-25T23:59:59.999Z,5123456789,light,3,1.00,\n"
+                "2026-11-25T23:59:59.999Z,5123456789,light,6,1.00,\n");
+
+    /* What's left, besides day 1, is today's file (two if midnight passed):
+     * opened at startup, header only. */
+    DIR *d = opendir(dir);
+    assert(d != NULL);
+    int today = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.')
+            continue;
+        if (strcmp(e->d_name, "2026-11-25.csv") != 0) {
+            expect_file(dir, e->d_name, STORE_HEADER);
+            today++;
+        }
+        assert(unlinkat(dirfd(d), e->d_name, 0) == 0);
+    }
+    assert(today >= 1);
+    assert(closedir(d) == 0);
+    assert(rmdir(dir) == 0);
+    assert(rmdir(tmp) == 0);
+}
+
 int main(void)
 {
     test_format();
     test_open_append();
     test_batch();
     test_backpressure();
+    test_daily();
     printf("test_store: all asserts passed\n");
     return 0;
 }

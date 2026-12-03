@@ -13,6 +13,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#define STORE_PATH_MAX 4096
+
 static const struct {
     uint32_t bit;
     const char *name;
@@ -49,8 +51,12 @@ int store_open(const char *path)
     }
     if (st.st_size == 0) {
         rc = write_all_once(fd, STORE_HEADER, sizeof STORE_HEADER - 1);
-        if (rc < 0)
+        if (rc < 0) {
+            /* A partial header would stop the next open from writing one. */
+            if (ftruncate(fd, 0) < 0)
+                log_warn(EV_SYSCALL_FAIL, "op=ftruncate csv=%s err=%s", path, strerror(errno));
             goto fail;
+        }
     }
     return fd;
 
@@ -140,6 +146,72 @@ static int write_all(int fd, const char *buf, size_t len)
     return 0;
 }
 
+/* Make day's file ("YYYY-MM-DD", not NUL-terminated) the open one. On failure
+ * returns -errno and leaves no file open, so the next call tries again. */
+static int open_day(struct store *s, const char *day)
+{
+    if (s->fd >= 0) {
+        if (memcmp(s->day, day, STORE_DAY_LEN) == 0)
+            return 0;
+        int rc = store_close(s->fd);
+        s->fd = -1;
+        if (rc < 0)
+            log_error(EV_STORE_ERROR, "op=close csv=%s/%s.csv err=%s",
+                      s->dir, s->day, strerror(-rc));
+    }
+
+    memcpy(s->day, day, STORE_DAY_LEN);
+    s->day[STORE_DAY_LEN] = '\0';
+    char path[STORE_PATH_MAX];
+    int n = snprintf(path, sizeof path, "%s/%s.csv", s->dir, s->day);
+    if (n < 0)
+        return -EIO;
+    if ((size_t)n >= sizeof path)
+        return -ENAMETOOLONG;
+    int fd = store_open(path);
+    if (fd < 0)
+        return fd;
+    s->fd = fd;
+    return 0;
+}
+
+/* Write a batch, in daily mode sending each run of same-day rows to its day's
+ * file. Failures are logged; returns the first one's -errno, or 0. */
+static int write_batch(struct store *s, const struct store_buf *b)
+{
+    int err = 0;
+    const char *p = b->data, *end = b->data + b->len;
+    while (p < end) {
+        const char *run = p;
+        uint32_t rows = 0;
+        const char *op = "write";
+        int rc = 0;
+        if (s->dir == NULL) {
+            p = end;
+            rows = b->rows;
+        } else {
+            /* Every buffered row is complete: date first, '\n' last. */
+            do {
+                p = (const char *)memchr(p, '\n', (size_t)(end - p)) + 1;
+                rows++;
+            } while (p < end && memcmp(p, run, STORE_DAY_LEN) == 0);
+            op = "open";
+            rc = open_day(s, run);
+        }
+        if (rc == 0) {
+            op = "write";
+            rc = write_all(s->fd, run, (size_t)(p - run));
+        }
+        if (rc < 0) {
+            log_error(EV_STORE_ERROR, "op=%s rows=%u bytes=%zu err=%s",
+                      op, rows, (size_t)(p - run), strerror(-rc));
+            if (err == 0)
+                err = rc;
+        }
+    }
+    return err;
+}
+
 static void *writer_main(void *arg)
 {
     struct store *s = arg;
@@ -154,10 +226,7 @@ static void *writer_main(void *arg)
         pthread_mutex_unlock(&s->mu);
 
         /* The slow part, done without the lock. */
-        int rc = write_all(s->fd, b->data, b->len);
-        if (rc < 0)
-            log_error(EV_STORE_ERROR, "op=write rows=%u bytes=%zu err=%s",
-                      b->rows, b->len, strerror(-rc));
+        int rc = write_batch(s, b);
 
         pthread_mutex_lock(&s->mu);
         if (rc < 0 && s->write_err == 0)
@@ -171,16 +240,9 @@ static void *writer_main(void *arg)
     return NULL;
 }
 
-int store_init(struct store *s, const char *path)
+/* Start the writer thread. On failure closes s->fd and returns -errno. */
+static int start_writer(struct store *s)
 {
-    memset(s, 0, sizeof *s);
-    s->active = &s->bufs[0];
-
-    int fd = store_open(path);
-    if (fd < 0)
-        return fd;
-    s->fd = fd;
-
     int rc = pthread_mutex_init(&s->mu, NULL);
     if (rc != 0)
         goto fail_fd;
@@ -197,8 +259,44 @@ fail_cv:
 fail_mu:
     pthread_mutex_destroy(&s->mu);
 fail_fd:
-    (void)close(fd);
+    (void)close(s->fd);
+    s->fd = -1;
     return -rc;
+}
+
+int store_init(struct store *s, const char *path)
+{
+    memset(s, 0, sizeof *s);
+    s->active = &s->bufs[0];
+
+    s->fd = store_open(path);
+    if (s->fd < 0)
+        return s->fd;
+    return start_writer(s);
+}
+
+int store_init_daily(struct store *s, const char *dir)
+{
+    memset(s, 0, sizeof *s);
+    s->active = &s->bufs[0];
+    s->fd = -1;
+    s->dir = dir;
+
+    if (mkdir(dir, 0755) < 0 && errno != EEXIST)
+        return -errno;
+
+    struct timespec now;
+    struct tm tm;
+    char today[STORE_DAY_LEN + 1];
+    if (clock_gettime(CLOCK_REALTIME, &now) < 0)
+        return -errno;
+    if (gmtime_r(&now.tv_sec, &tm) == NULL
+        || strftime(today, sizeof today, "%Y-%m-%d", &tm) != STORE_DAY_LEN)
+        return -EOVERFLOW;
+    int rc = open_day(s, today);
+    if (rc < 0)
+        return rc;
+    return start_writer(s);
 }
 
 /* Under s->mu: give the active buffer to the writer. Caller checked that
@@ -305,7 +403,7 @@ int store_shutdown(struct store *s)
     pthread_mutex_destroy(&s->mu);
 
     int err = s->write_err;
-    int crc = store_close(s->fd);
+    int crc = s->fd >= 0 ? store_close(s->fd) : 0;
     s->fd = -1;
     if (err == 0 && rc != 0)
         err = -rc;

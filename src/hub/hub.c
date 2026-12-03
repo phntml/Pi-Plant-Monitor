@@ -23,7 +23,11 @@
  * Hub process (minimal): accepts sensor connections on a Unix socket and
  * appends every reading to a CSV through the store.
  *
- * Usage: hub [--socket=PATH] [--csv=PATH] [--stale-ms=N]
+ * Usage: hub [--socket=PATH] [--csv-dir=DIR | --csv=PATH] [--stale-ms=N]
+ *
+ * Readings go to one file per UTC day, DIR/YYYY-MM-DD.csv (see store.h). The
+ * default DIR is relative to the repo root; DIR is created if missing, but not
+ * its parents. --csv=PATH writes everything to that one file instead.
  *
  * One epoll loop serves the listening socket, every client, and a periodic
  * timerfd. All descriptors are non-blocking and each ready client gets one
@@ -80,7 +84,7 @@
 #define EXIT_USAGE   2
 
 #define HUB_SOCKET_DEFAULT   "hub.sock"
-#define HUB_CSV_DEFAULT      "readings.csv"
+#define HUB_CSV_DIR_DEFAULT  "docs/evidence/readings"
 #define HUB_MAX_CLIENTS      8
 #define HUB_BACKLOG          8
 #define HUB_TICK_MS          1000L
@@ -129,9 +133,9 @@ static void on_stop(int sig)
 
 static void usage(FILE *out)
 {
-    fprintf(out, "usage: hub [--socket=PATH] [--csv=PATH] [--stale-ms=N]"
+    fprintf(out, "usage: hub [--socket=PATH] [--csv-dir=DIR | --csv=PATH] [--stale-ms=N]"
                  "  (defaults: %s, %s, %ld)\n",
-            HUB_SOCKET_DEFAULT, HUB_CSV_DEFAULT, HUB_STALE_MS_DEFAULT);
+            HUB_SOCKET_DEFAULT, HUB_CSV_DIR_DEFAULT, HUB_STALE_MS_DEFAULT);
 }
 
 static int64_t mono_ns(void)
@@ -402,12 +406,13 @@ int main(int argc, char **argv)
     static const struct option opts[] = {
         { "socket",   required_argument, NULL, 's' },
         { "csv",      required_argument, NULL, 'c' },
+        { "csv-dir",  required_argument, NULL, 'd' },
         { "stale-ms", required_argument, NULL, 't' },
         { "help",     no_argument,       NULL, 'h' },
         { NULL, 0, NULL, 0 },
     };
     const char *socket_path = HUB_SOCKET_DEFAULT;
-    const char *csv_path = HUB_CSV_DEFAULT;
+    const char *csv_path = NULL, *csv_dir = NULL;
     long stale_ms = HUB_STALE_MS_DEFAULT;
 
     int opt;
@@ -418,6 +423,9 @@ int main(int argc, char **argv)
             break;
         case 'c':
             csv_path = optarg;
+            break;
+        case 'd':
+            csv_dir = optarg;
             break;
         case 't': {
             char *end;
@@ -444,6 +452,16 @@ int main(int argc, char **argv)
         usage(stderr);
         return EXIT_USAGE;
     }
+    if (csv_path != NULL && csv_dir != NULL) {
+        fprintf(stderr, "hub: --csv and --csv-dir cannot be used together\n");
+        usage(stderr);
+        return EXIT_USAGE;
+    }
+    if (csv_path == NULL && csv_dir == NULL)
+        csv_dir = HUB_CSV_DIR_DEFAULT;
+    /* For log lines: csv=PATH or csv_dir=DIR. */
+    const char *csv_key = csv_dir != NULL ? "csv_dir" : "csv";
+    const char *csv_val = csv_dir != NULL ? csv_dir : csv_path;
     const int64_t stale_ns = (int64_t)stale_ms * NS_PER_MS;
 
     if (log_open(NULL, "hub") < 0)
@@ -478,9 +496,9 @@ int main(int argc, char **argv)
 
     /* After the signal mask is set: the writer thread inherits it. */
     static struct store store;
-    int rc = store_init(&store, csv_path);
+    int rc = csv_dir != NULL ? store_init_daily(&store, csv_dir) : store_init(&store, csv_path);
     if (rc < 0) {
-        log_error(EV_STORE_ERROR, "op=open csv=%s err=%s", csv_path, strerror(-rc));
+        log_error(EV_STORE_ERROR, "op=open %s=%s err=%s", csv_key, csv_val, strerror(-rc));
         return EXIT_RUNTIME;
     }
 
@@ -516,7 +534,7 @@ int main(int argc, char **argv)
     if (set_nonblock(listen_fd) < 0 || epoll_add(epfd, listen_fd, TAG_LISTEN) < 0)
         goto cleanup;
     health_init();
-    log_info(EV_START, "socket=%s csv=%s stale_ms=%ld", socket_path, csv_path, stale_ms);
+    log_info(EV_START, "socket=%s %s=%s stale_ms=%ld", socket_path, csv_key, csv_val, stale_ms);
 
     while (!stop_requested) {
         struct epoll_event evs[2 + HUB_MAX_CLIENTS];
@@ -566,7 +584,7 @@ cleanup:
     }
     rc = store_shutdown(&store);
     if (rc < 0) {
-        log_error(EV_STORE_ERROR, "op=close csv=%s err=%s", csv_path, strerror(-rc));
+        log_error(EV_STORE_ERROR, "op=close %s=%s err=%s", csv_key, csv_val, strerror(-rc));
         exit_code = EXIT_RUNTIME;
     }
     if (exit_code == EXIT_OK)
