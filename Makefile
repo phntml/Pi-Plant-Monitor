@@ -44,9 +44,12 @@ TEST_SRCS := $(wildcard tests/*.c)
 TEST_BINS := $(patsubst tests/%.c,$(BIN)/tests/%,$(TEST_SRCS))
 TEST_OBJS := $(patsubst tests/%.c,$(OBJ)/tests/%.o,$(TEST_SRCS))
 
+# Fault-injection tests are tests/fault_*.c; `make test` runs them too.
+FAULT_BINS := $(filter $(BIN)/tests/fault_%,$(TEST_BINS))
+
 .SECONDARY: $(TEST_OBJS)
 
-.PHONY: all sensors hub supervisor test asan memcheck clean
+.PHONY: all sensors hub supervisor test faulttest asan memcheck clean
 
 all: $(PROGS)
 
@@ -93,6 +96,14 @@ $(BIN)/tests/%: $(OBJ)/tests/%.o $(LIBSENSOR) $(LIBSTORE) $(LIBCOMMON)
 test: $(TEST_BINS) $(PROGS)
 	@fail=0; \
 	for t in $(TEST_BINS); do \
+		if ./$$t; then echo "PASS $$t"; \
+		else echo "FAIL $$t"; fail=1; fi; \
+	done; \
+	exit $$fail
+
+faulttest: $(FAULT_BINS) $(PROGS)
+	@fail=0; \
+	for t in $(FAULT_BINS); do \
 		if ./$$t; then echo "PASS $$t"; \
 		else echo "FAIL $$t"; fail=1; fi; \
 	done; \
