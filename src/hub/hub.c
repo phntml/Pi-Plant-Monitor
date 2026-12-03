@@ -24,6 +24,7 @@
  * appends every reading to a CSV through the store.
  *
  * Usage: hub [--socket=PATH] [--csv-dir=DIR | --csv=PATH] [--stale-ms=N]
+ *            [--flush-ms=N]
  *
  * Readings go to one file per UTC day, DIR/YYYY-MM-DD.csv (see store.h). The
  * default DIR is relative to the repo root; DIR is created if missing, but not
@@ -67,9 +68,10 @@
  *
  * Valid readings from every sensor go to one batched store (see store.h):
  * the epoll thread only copies the formatted row into a fixed buffer, and a
- * writer thread does the disk write. Each tick hands the buffer off, so the
- * CSV lags by at most one tick, and a slow disk never stalls receiving. All
- * buffered rows are written before the hub exits.
+ * writer thread does the disk write and fsync, so a slow disk never stalls
+ * receiving. Rows are flushed at STORE_FLUSH_ROWS rows, or when the oldest is
+ * --flush-ms old; the age is checked each tick, so that can be one tick late.
+ * All buffered rows are written before the hub exits.
  *
  * Exit codes:
  *   0  clean exit (SIGTERM/SIGINT)
@@ -134,8 +136,8 @@ static void on_stop(int sig)
 static void usage(FILE *out)
 {
     fprintf(out, "usage: hub [--socket=PATH] [--csv-dir=DIR | --csv=PATH] [--stale-ms=N]"
-                 "  (defaults: %s, %s, %ld)\n",
-            HUB_SOCKET_DEFAULT, HUB_CSV_DIR_DEFAULT, HUB_STALE_MS_DEFAULT);
+                 " [--flush-ms=N]  (defaults: %s, %s, %ld, %ld)\n",
+            HUB_SOCKET_DEFAULT, HUB_CSV_DIR_DEFAULT, HUB_STALE_MS_DEFAULT, STORE_FLUSH_MS);
 }
 
 static int64_t mono_ns(void)
@@ -378,7 +380,7 @@ static void handle_client(int epfd, struct client *c, struct store *store)
                   client_name(c), r->seq, strerror(-rc));
 }
 
-/* Periodic work: staleness checks and handing buffered rows to the writer. */
+/* Periodic work: staleness checks and flushing rows that are due. */
 static void on_tick(int tfd, struct client *clients, int64_t stale_ns, struct store *store)
 {
     uint64_t expirations;
@@ -398,7 +400,7 @@ static void on_tick(int tfd, struct client *clients, int64_t stale_ns, struct st
         }
     }
     health_check(now);
-    store_flush(store);
+    store_flush_due(store);
 }
 
 int main(int argc, char **argv)
@@ -408,12 +410,14 @@ int main(int argc, char **argv)
         { "csv",      required_argument, NULL, 'c' },
         { "csv-dir",  required_argument, NULL, 'd' },
         { "stale-ms", required_argument, NULL, 't' },
+        { "flush-ms", required_argument, NULL, 'f' },
         { "help",     no_argument,       NULL, 'h' },
         { NULL, 0, NULL, 0 },
     };
     const char *socket_path = HUB_SOCKET_DEFAULT;
     const char *csv_path = NULL, *csv_dir = NULL;
     long stale_ms = HUB_STALE_MS_DEFAULT;
+    long flush_ms = STORE_FLUSH_MS;
 
     int opt;
     while ((opt = getopt_long(argc, argv, "", opts, NULL)) != -1) {
@@ -434,6 +438,18 @@ int main(int argc, char **argv)
             if (errno != 0 || end == optarg || *end != '\0' || stale_ms <= 0
                 || stale_ms > 24L * 3600 * 1000) {
                 fprintf(stderr, "hub: invalid --stale-ms '%s'\n", optarg);
+                usage(stderr);
+                return EXIT_USAGE;
+            }
+            break;
+        }
+        case 'f': {
+            char *end;
+            errno = 0;
+            flush_ms = strtol(optarg, &end, 10);
+            if (errno != 0 || end == optarg || *end != '\0' || flush_ms <= 0
+                || flush_ms > 24L * 3600 * 1000) {
+                fprintf(stderr, "hub: invalid --flush-ms '%s'\n", optarg);
                 usage(stderr);
                 return EXIT_USAGE;
             }
@@ -501,6 +517,7 @@ int main(int argc, char **argv)
         log_error(EV_STORE_ERROR, "op=open %s=%s err=%s", csv_key, csv_val, strerror(-rc));
         return EXIT_RUNTIME;
     }
+    store_set_policy(&store, STORE_FLUSH_ROWS, flush_ms);
 
     epfd = epoll_create1(EPOLL_CLOEXEC);
     if (epfd < 0) {
@@ -534,7 +551,8 @@ int main(int argc, char **argv)
     if (set_nonblock(listen_fd) < 0 || epoll_add(epfd, listen_fd, TAG_LISTEN) < 0)
         goto cleanup;
     health_init();
-    log_info(EV_START, "socket=%s %s=%s stale_ms=%ld", socket_path, csv_key, csv_val, stale_ms);
+    log_info(EV_START, "socket=%s %s=%s stale_ms=%ld flush_rows=%d flush_ms=%ld",
+             socket_path, csv_key, csv_val, stale_ms, STORE_FLUSH_ROWS, flush_ms);
 
     while (!stop_requested) {
         struct epoll_event evs[2 + HUB_MAX_CLIENTS];

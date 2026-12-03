@@ -140,7 +140,8 @@ int main(int argc, char **argv)
     const char *both[4] = { "--csv=r.csv", "--csv-dir=readings", NULL, NULL };
     assert(wait_exit(spawn("hub", both, NULL)) == 2);
 
-    const char *hub_args[4] = { "--socket=h.sock", "--csv-dir=readings", NULL, NULL };
+    const char *hub_args[4] = { "--socket=h.sock", "--csv-dir=readings",
+                                "--flush-ms=1", NULL };
     const char *light_args[4] = { "--backend=fake", "--socket=h.sock",
                                   "--count=5", "--period-ms=10" };
     for (int run = 1; run <= RUNS; run++) {

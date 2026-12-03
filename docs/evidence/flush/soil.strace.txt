@@ -1,0 +1,9 @@
+77214 00:01:22.592670 write(3</home/phntml/.flushtrace-n7A6lC/soil.csv>, "wall_time,mono_ns,sensor,seq,value,flags\n", 41) = 41
+77215 00:01:38.597425 write(3</home/phntml/.flushtrace-n7A6lC/soil.csv>, "2026-12-03T07:01:23.581Z,43141116334072,soil,0,70.22,SYNTHETIC\n2026-12-03T07:01:"..., 126) = 126
+77215 00:01:38.597874 fsync(3</home/phntml/.flushtrace-n7A6lC/soil.csv>) = 0
+77215 00:01:58.598553 write(3</home/phntml/.flushtrace-n7A6lC/soil.csv>, "2026-12-03T07:01:43.581Z,43161116386596,soil,2,68.99,SYNTHETIC\n2026-12-03T07:01:"..., 126) = 126
+77215 00:01:58.599354 fsync(3</home/phntml/.flushtrace-n7A6lC/soil.csv>) = 0
+77215 00:02:18.597885 write(3</home/phntml/.flushtrace-n7A6lC/soil.csv>, "2026-12-03T07:02:03.581Z,43181116294803,soil,4,67.81,SYNTHETIC\n2026-12-03T07:02:"..., 126) = 126
+77215 00:02:18.598624 fsync(3</home/phntml/.flushtrace-n7A6lC/soil.csv>) = 0
+77215 00:02:27.896869 write(3</home/phntml/.flushtrace-n7A6lC/soil.csv>, "2026-12-03T07:02:23.581Z,43201116401767,soil,6,67.06,SYNTHETIC\n", 63) = 63
+77215 00:02:27.897055 fsync(3</home/phntml/.flushtrace-n7A6lC/soil.csv>) = 0

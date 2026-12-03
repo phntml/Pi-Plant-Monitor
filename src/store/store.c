@@ -146,6 +146,19 @@ static int write_all(int fd, const char *buf, size_t len)
     return 0;
 }
 
+/* Returns 0 or -errno. Only EINTR is retried (see store.h). */
+static int sync_fd(int fd)
+{
+    while (fsync(fd) < 0) {
+        if (errno == EINTR)
+            continue;
+        if (errno == EINVAL)
+            return 0; /* not a file that can be synced, e.g. a FIFO */
+        return -errno;
+    }
+    return 0;
+}
+
 /* Make day's file ("YYYY-MM-DD", not NUL-terminated) the open one. On failure
  * returns -errno and leaves no file open, so the next call tries again. */
 static int open_day(struct store *s, const char *day)
@@ -175,7 +188,7 @@ static int open_day(struct store *s, const char *day)
     return 0;
 }
 
-/* Write a batch, in daily mode sending each run of same-day rows to its day's
+/* Write and fsync a batch, in daily mode sending each run of same-day rows to its day's
  * file. Failures are logged; returns the first one's -errno, or 0. */
 static int write_batch(struct store *s, const struct store_buf *b)
 {
@@ -201,6 +214,10 @@ static int write_batch(struct store *s, const struct store_buf *b)
         if (rc == 0) {
             op = "write";
             rc = write_all(s->fd, run, (size_t)(p - run));
+        }
+        if (rc == 0) {
+            op = "fsync";
+            rc = sync_fd(s->fd);
         }
         if (rc < 0) {
             log_error(EV_STORE_ERROR, "op=%s rows=%u bytes=%zu err=%s",
@@ -320,6 +337,28 @@ static uint64_t end_drop_episode(struct store *s)
     return n;
 }
 
+static int64_t mono_ns(void)
+{
+    struct timespec ts;
+    /* CLOCK_MONOTONIC cannot fail with a valid pointer. */
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+void store_set_policy(struct store *s, uint32_t rows, long ms)
+{
+    pthread_mutex_lock(&s->mu);
+    s->flush_rows = rows;
+    s->flush_ns = (int64_t)ms * 1000000;
+    pthread_mutex_unlock(&s->mu);
+}
+
+/* Under s->mu: true if the active buffer has reached the row limit. */
+static bool rows_due(const struct store *s)
+{
+    return s->flush_rows != 0 && s->active->rows >= s->flush_rows;
+}
+
 int store_put(struct store *s, const struct msg_reading *r)
 {
     char row[STORE_ROW_MAX];
@@ -349,9 +388,15 @@ int store_put(struct store *s, const struct msg_reading *r)
         }
     }
     if (!drop) {
+        if (s->active->rows == 0)
+            s->active->first_ns = mono_ns();
         memcpy(s->active->data + s->active->len, row, (size_t)n);
         s->active->len += (size_t)n;
         s->active->rows++;
+        if (s->pending == NULL && rows_due(s)) {
+            hand_off(s);
+            recovered = end_drop_episode(s);
+        }
     }
     pthread_mutex_unlock(&s->mu);
 
@@ -366,11 +411,12 @@ int store_put(struct store *s, const struct msg_reading *r)
     return drop ? -ENOBUFS : 0;
 }
 
-void store_flush(struct store *s)
+void store_flush_due(struct store *s)
 {
     uint64_t recovered = 0;
     pthread_mutex_lock(&s->mu);
-    if (s->pending == NULL && s->active->len > 0) {
+    if (s->pending == NULL && s->active->len > 0
+        && (rows_due(s) || mono_ns() - s->active->first_ns >= s->flush_ns)) {
         hand_off(s);
         recovered = end_drop_episode(s);
     }

@@ -35,19 +35,28 @@
  * that live inside struct store, so nothing is allocated after store_init()
  * and memory never grows. A writer thread owns the disk write: the caller
  * only copies rows into the active buffer and swaps buffers, never waiting
- * on I/O. Hand-offs happen on store_flush() (periodic) or early, logged as
- * STORE_FLUSH reason=full, when the active buffer has no room for a row.
+ * on I/O. Hand-offs follow the flush policy below; one forced because the
+ * active buffer has no room for a row is logged as STORE_FLUSH reason=full.
  * If that happens while the writer is still busy with the other buffer, the
  * new row is dropped (-ENOBUFS) rather than blocking; each such episode is
  * logged as STORE_ERROR reason=backpressure, and again with recovered=1 and
  * the drop count once a hand-off succeeds.
+ *
+ * Flush policy (store_set_policy): a buffer is handed off once it holds a set
+ * number of rows or its oldest row reaches a set age, whichever is first. Each
+ * flush is write() then one fsync(), both on the writer thread. A flush whose
+ * rows span two days goes to two files and so needs one fsync() for each.
+ * While the writer is busy a due flush waits, and rows keep collecting in the
+ * active buffer. A failed fsync() is logged as STORE_ERROR op=fsync and not
+ * retried: the kernel may have dropped the data, and a second fsync() would
+ * then wrongly succeed.
  *
  * Row identity: (sensor, seq). After a hub restart, sensors replay their
  * recent readings, so the same (sensor, seq) can appear twice; readers must
  * treat later copies as duplicates. Startup recovery (not yet implemented)
  * will drop replayed readings that are already stored.
  *
- * Not yet: fsync policy, retention, recovery.
+ * Not yet: retention, recovery.
  */
 
 #define STORE_HEADER  "wall_time,mono_ns,sensor,seq,value,flags\n"
@@ -78,10 +87,22 @@ int store_close(int fd);
 #define STORE_BATCH_ROWS  64
 #define STORE_BATCH_BYTES (STORE_BATCH_ROWS * STORE_ROW_MAX) /* per buffer */
 
+/*
+ * The hub's flush policy. PLACEHOLDERS until the sensors are calibrated on real
+ * hardware. At the default sample rates (light 1/s, soil 1 per 10 s) the row
+ * limit is reached about every 9 s; the age limit covers light being down,
+ * when soil alone would need 100 s. Keep the row limit below the sensors'
+ * replay ring (SENSOR_RING_LEN), so a killed hub's unflushed rows are resent.
+ */
+#define STORE_FLUSH_ROWS 10
+#define STORE_FLUSH_MS   15000L
+_Static_assert(STORE_FLUSH_ROWS <= STORE_BATCH_ROWS, "row limit must fit in a buffer");
+
 struct store_buf {
     char data[STORE_BATCH_BYTES];
     size_t len;
     uint32_t rows;
+    int64_t first_ns; /* CLOCK_MONOTONIC when the first row was added */
 };
 
 /* Fields are private to store.c. */
@@ -99,7 +120,9 @@ struct store {
     bool stopping;
     bool dropping;             /* in a backpressure episode */
     uint64_t dropped;          /* rows dropped in the current episode */
-    int write_err;             /* first failed write's -errno, else 0 */
+    int write_err;             /* first failed open, write or fsync's -errno, else 0 */
+    uint32_t flush_rows;       /* policy: 0 = no row limit */
+    int64_t flush_ns;          /* policy: 0 = any age is due */
 };
 
 /*
@@ -120,19 +143,29 @@ int store_init(struct store *s, const char *path);
 int store_init_daily(struct store *s, const char *dir);
 
 /*
- * Format r and copy it into the active buffer. Never waits on I/O. Returns 0,
+ * Set the flush policy: flush at `rows` rows (0 = no row limit) or once the
+ * oldest buffered row is `ms` old (0 = at every store_flush_due()). Call after
+ * init and before the first store_put(). Until then both are 0.
+ */
+void store_set_policy(struct store *s, uint32_t rows, long ms);
+
+/*
+ * Format r and copy it into the active buffer, handing the buffer to the
+ * writer if that reaches the row limit. Never waits on I/O. Returns 0,
  * -EINVAL for an unknown sensor_id, or -ENOBUFS if the row was dropped
  * because both buffers are full (already logged).
  */
 int store_put(struct store *s, const struct msg_reading *r);
 
-/* Hand buffered rows to the writer if it is idle; otherwise leave them for
- * the next call. Never waits on I/O. */
-void store_flush(struct store *s);
+/* Hand buffered rows to the writer if the policy says they are due and it is
+ * idle; otherwise leave them for the next call. Call periodically: the age
+ * limit is only checked here. Never waits on I/O. */
+void store_flush_due(struct store *s);
 
 /*
- * Write out everything buffered, stop the writer thread and close the file.
- * Blocks until done. Returns 0 or -errno (a failed open, write or close).
+ * Write and fsync everything buffered, stop the writer thread and close the file.
+ * Blocks until done. Returns 0 or -errno (a failed open, write, fsync or
+ * close).
  */
 int store_shutdown(struct store *s);
 

@@ -21,8 +21,9 @@
  *   3. A and B send interleaved;
  *   4. A stays silent past --stale-ms while B keeps sending: the hub's timer
  *      flags A (HEARTBEAT_MISSED) and never B; A speaks again -> recovered=1.
- *      The CSV is written in batches, up to one tick behind, so while the
- *      test waits for rows here B sends heartbeats like a real sensor;
+ *      The CSV is written in batches, up to one tick behind (--flush-ms=1),
+ *      so while the test waits for rows here B sends heartbeats like a real
+ *      sensor;
  *   5. both disconnect, SIGTERM -> clean STOP, exit 0, socket removed;
  *   6. the CSV holds every reading from both, in seq order per sensor.
  */
@@ -55,7 +56,8 @@ static pid_t spawn_hub(int *err_fd)
             _exit(127);
         char stale[32];
         snprintf(stale, sizeof stale, "--stale-ms=%d", STALE_MS);
-        execl(path, "hub", "--socket=h.sock", "--csv=r.csv", stale, (char *)NULL);
+        execl(path, "hub", "--socket=h.sock", "--csv=r.csv", stale, "--flush-ms=1",
+              (char *)NULL);
         _exit(127);
     }
     assert(close(pfd[1]) == 0);

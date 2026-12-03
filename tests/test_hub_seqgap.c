@@ -50,7 +50,8 @@ static pid_t spawn_hub(int *err_fd)
         close(pfd[1]);
         if (chdir(tmpdir) < 0)
             _exit(127);
-        execl(path, "hub", "--socket=h.sock", "--csv=r.csv", (char *)NULL);
+        execl(path, "hub", "--socket=h.sock", "--csv=r.csv", "--flush-ms=1",
+              (char *)NULL);
         _exit(127);
     }
     assert(close(pfd[1]) == 0);

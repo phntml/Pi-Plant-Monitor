@@ -1,0 +1,17 @@
+77100 00:00:17.196443 write(3</home/phntml/.flushtrace-n7A6lC/both.csv>, "wall_time,mono_ns,sensor,seq,value,flags\n", 41) = 41
+77101 00:00:26.159901 write(3</home/phntml/.flushtrace-n7A6lC/both.csv>, "2026-12-03T07:00:18.158Z,43075693677741,light,0,2.54,SYNTHETIC\n2026-12-03T07:00:"..., 642) = 642
+77101 00:00:26.160374 fsync(3</home/phntml/.flushtrace-n7A6lC/both.csv>) = 0
+77101 00:00:35.159665 write(3</home/phntml/.flushtrace-n7A6lC/both.csv>, "2026-12-03T07:00:27.158Z,43084694025169,light,9,177.53,SYNTHETIC\n2026-12-03T07:0"..., 656) = 656
+77101 00:00:35.159854 fsync(3</home/phntml/.flushtrace-n7A6lC/both.csv>) = 0
+77101 00:00:44.160182 write(3</home/phntml/.flushtrace-n7A6lC/both.csv>, "2026-12-03T07:00:36.158Z,43093693871972,light,18,347.52,SYNTHETIC\n2026-12-03T07:"..., 657) = 657
+77101 00:00:44.160619 fsync(3</home/phntml/.flushtrace-n7A6lC/both.csv>) = 0
+77101 00:00:53.160145 write(3</home/phntml/.flushtrace-n7A6lC/both.csv>, "2026-12-03T07:00:45.158Z,43102694165075,light,27,492.44,SYNTHETIC\n2026-12-03T07:"..., 657) = 657
+77101 00:00:53.160514 fsync(3</home/phntml/.flushtrace-n7A6lC/both.csv>) = 0
+77101 00:01:02.159605 write(3</home/phntml/.flushtrace-n7A6lC/both.csv>, "2026-12-03T07:00:54.158Z,43111693806532,light,36,635.58,SYNTHETIC\n2026-12-03T07:"..., 657) = 657
+77101 00:01:02.160022 fsync(3</home/phntml/.flushtrace-n7A6lC/both.csv>) = 0
+77101 00:01:11.161759 write(3</home/phntml/.flushtrace-n7A6lC/both.csv>, "2026-12-03T07:01:03.158Z,43120693757722,light,45,774.72,SYNTHETIC\n2026-12-03T07:"..., 657) = 657
+77101 00:01:11.162273 fsync(3</home/phntml/.flushtrace-n7A6lC/both.csv>) = 0
+77101 00:01:20.160710 write(3</home/phntml/.flushtrace-n7A6lC/both.csv>, "2026-12-03T07:01:12.158Z,43129694138597,light,54,895.88,SYNTHETIC\n2026-12-03T07:"..., 657) = 657
+77101 00:01:20.161414 fsync(3</home/phntml/.flushtrace-n7A6lC/both.csv>) = 0
+77101 00:01:22.519704 write(3</home/phntml/.flushtrace-n7A6lC/both.csv>, "2026-12-03T07:01:21.158Z,43138694125958,light,63,988.79,SYNTHETIC\n2026-12-03T07:"..., 133) = 133
+77101 00:01:22.520128 fsync(3</home/phntml/.flushtrace-n7A6lC/both.csv>) = 0

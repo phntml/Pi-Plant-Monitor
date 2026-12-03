@@ -1,20 +1,42 @@
-#define _GNU_SOURCE /* F_SETPIPE_SZ */
+#define _GNU_SOURCE /* F_SETPIPE_SZ, syscall */
 #undef NDEBUG
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "log.h"
 #include "msg.h"
 #include "store.h"
+
+/* Replaces libc's fsync() for the store: counts calls, notes the file's size
+ * at the time of the call, and can fail with a chosen errno. */
+static atomic_int fsync_calls, fsync_fail;
+static atomic_long fsync_size;
+
+int fsync(int fd)
+{
+    struct stat st;
+    assert(fstat(fd, &st) == 0);
+    atomic_store(&fsync_size, (long)st.st_size);
+    int err = atomic_load(&fsync_fail);
+    int rc = err != 0 ? -1 : (int)syscall(SYS_fsync, fd);
+    if (err != 0)
+        errno = err;
+    int saved = errno;
+    atomic_fetch_add(&fsync_calls, 1);
+    errno = saved;
+    return rc;
+}
 
 static struct msg_reading reading(uint32_t sensor, uint32_t seq, double v, uint32_t flags)
 {
@@ -435,6 +457,99 @@ static void test_daily(void)
     assert(rmdir(tmp) == 0);
 }
 
+static void put_rows(struct store *s, uint32_t *seq, int n)
+{
+    for (int i = 0; i < n; i++, (*seq)++) {
+        struct msg_reading r = reading(SENSOR_LIGHT, *seq, *seq, MSG_FLAG_SIMULATED);
+        assert(store_put(s, &r) == 0);
+    }
+}
+
+/* Wait for the want-th fsync; it must come after all `rows` rows were written,
+ * and no further one may follow. */
+static void expect_fsync(int want, uint32_t rows)
+{
+    for (int i = 0; i < 500 && atomic_load(&fsync_calls) < want; i++)
+        sleep_ms(10);
+    sleep_ms(50);
+    assert(atomic_load(&fsync_calls) == want);
+    char *exp = expected_rows(rows);
+    assert(atomic_load(&fsync_size) == (long)strlen(exp));
+    free(exp);
+}
+
+/*
+ * Flush policy: a flush happens at the row limit or the age limit, not before,
+ * and at shutdown if rows are left. Each is a write followed by one fsync.
+ */
+static void test_policy(void)
+{
+    char dir[] = "/tmp/test_store_policy-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char csv[64], logp[64];
+    assert(snprintf(csv, sizeof csv, "%s/r.csv", dir) < (int)sizeof csv);
+    assert(snprintf(logp, sizeof logp, "%s/log", dir) < (int)sizeof logp);
+    assert(log_open(logp, "test_store") == 0);
+
+    static struct store s;
+    uint32_t seq = 0;
+    atomic_store(&fsync_calls, 0);
+
+    /* Row limit, with the age limit out of reach. */
+    assert(store_init(&s, csv) == 0);
+    store_set_policy(&s, STORE_FLUSH_ROWS, 3600 * 1000L);
+    for (int flush = 1; flush <= 3; flush++) {
+        put_rows(&s, &seq, STORE_FLUSH_ROWS - 1);
+        store_flush_due(&s);
+        sleep_ms(50);
+        assert(atomic_load(&fsync_calls) == flush - 1);
+        put_rows(&s, &seq, 1);
+        expect_fsync(flush, seq);
+    }
+    assert(store_shutdown(&s) == 0); /* nothing buffered: no flush */
+    assert(atomic_load(&fsync_calls) == 3);
+
+    /* Age limit, counted from the oldest row; then leftovers at shutdown. */
+    assert(store_init(&s, csv) == 0);
+    store_set_policy(&s, STORE_FLUSH_ROWS, 1000);
+    sleep_ms(1100); /* time with nothing buffered does not count */
+    put_rows(&s, &seq, 1);
+    store_flush_due(&s);
+    sleep_ms(50);
+    assert(atomic_load(&fsync_calls) == 3);
+    sleep_ms(1000);
+    put_rows(&s, &seq, 1); /* a newer row does not restart the clock */
+    store_flush_due(&s);
+    expect_fsync(4, seq);
+    store_flush_due(&s); /* nothing buffered: no flush */
+    put_rows(&s, &seq, 3);
+    assert(store_shutdown(&s) == 0);
+    expect_fsync(5, seq);
+
+    /* A failed fsync is logged, not retried, and reported at shutdown. */
+    assert(store_init(&s, csv) == 0);
+    store_set_policy(&s, STORE_FLUSH_ROWS, 3600 * 1000L);
+    atomic_store(&fsync_fail, EIO);
+    put_rows(&s, &seq, STORE_FLUSH_ROWS);
+    expect_fsync(6, seq);
+    atomic_store(&fsync_fail, 0);
+    assert(store_shutdown(&s) == -EIO);
+    assert(atomic_load(&fsync_calls) == 6);
+    assert(log_close() == 0);
+
+    char *log = slurp(logp);
+    assert(strstr(log, " STORE_ERROR op=fsync rows=") != NULL);
+    free(log);
+    char *got = slurp(csv), *exp = expected_rows(seq);
+    assert(strcmp(got, exp) == 0);
+    free(got);
+    free(exp);
+
+    assert(unlink(csv) == 0);
+    assert(unlink(logp) == 0);
+    assert(rmdir(dir) == 0);
+}
+
 int main(void)
 {
     test_format();
@@ -442,6 +557,7 @@ int main(void)
     test_batch();
     test_backpressure();
     test_daily();
+    test_policy();
     printf("test_store: all asserts passed\n");
     return 0;
 }
