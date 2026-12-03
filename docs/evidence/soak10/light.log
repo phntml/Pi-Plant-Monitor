@@ -1,0 +1,4 @@
+2026-12-03T00:07:44.489Z INFO light_proc[53498] START backend=fake sensor=light period_ms=1000 heartbeat_ms=2000
+2026-12-03T00:17:47.470Z INFO light_proc[53498] SIGNAL sig=TERM readings=603
+2026-12-03T00:17:47.470Z INFO light_proc[53498] SENSOR_EXIT code=0 reason=signal sig=TERM readings=603 heartbeats=302 lost=0 reconnects=0
+2026-12-03T00:17:47.470Z INFO light_proc[53498] STOP readings=603 heartbeats=302 missed=0 lost=0 reconnects=0

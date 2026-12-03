@@ -1,0 +1,9 @@
+0 -> /dev/null
+1 -> /tmp/claude-1000/-home-phntml-projects-CS-370-Pi-Plant-Monitor/96675b34-d0fd-41c9-b831-c99c966d0806/tasks/b8y7mnulf.output
+2 -> /tmp/claude-1000/-home-phntml-projects-CS-370-Pi-Plant-Monitor/96675b34-d0fd-41c9-b831-c99c966d0806/scratchpad/soak10/hub.log
+3 -> /tmp/claude-1000/-home-phntml-projects-CS-370-Pi-Plant-Monitor/96675b34-d0fd-41c9-b831-c99c966d0806/scratchpad/soak10/readings.csv
+4 -> anon_inode:[eventpoll]
+5 -> anon_inode:[timerfd]
+6 -> socket:[86160]
+7 -> socket:[86161]
+8 -> socket:[86162]

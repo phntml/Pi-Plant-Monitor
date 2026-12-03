@@ -1,0 +1,4 @@
+2026-12-03T00:07:44.490Z INFO soil_proc[53499] START backend=fake sensor=soil period_ms=10000 heartbeat_ms=2000
+2026-12-03T00:17:47.473Z INFO soil_proc[53499] SIGNAL sig=TERM readings=61
+2026-12-03T00:17:47.473Z INFO soil_proc[53499] SENSOR_EXIT code=0 reason=signal sig=TERM readings=61 heartbeats=302 lost=0 reconnects=0
+2026-12-03T00:17:47.473Z INFO soil_proc[53499] STOP readings=61 heartbeats=302 missed=0 lost=0 reconnects=0
