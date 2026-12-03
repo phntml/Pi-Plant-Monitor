@@ -17,15 +17,16 @@
  *   2. SIGKILL the hub (its socket file is left behind): the sensor logs
  *      HUB_LOST and keeps sampling;
  *   3. after ~400 ms (so the 100/200/400 ms backoff fails more than once)
- *      start a new hub on the same socket path and CSV; it must bind over
- *      the stale socket;
+ *      append a partial row to the CSV, as if the hub had died mid-write, and
+ *      start a new hub on the same socket path and CSV; it must log
+ *      STORE_RECOVERED and bind over the stale socket;
  *   4. the sensor logs HUB_RECONNECTED attempts>=2 dropped=0;
  *   5. SIGTERM the sensor: exit 0; the new hub logs no SEQ_GAP or BAD_MSG,
  *      and SENSOR_DISCONNECTED reports seq_gaps=0 seq_missed=0; SIGTERM the
  *      hub: exit 0;
- *   6. the CSV has one header, and every light seq from 0 to the last one
- *      appears at least once (replay may duplicate a few: (sensor, seq) is
- *      a row's identity).
+ *   6. the CSV has one header and only complete rows, and every light seq from
+ *      0 to the last one appears exactly once: replayed readings that were
+ *      already stored are dropped.
  */
 
 static char bindir[512];
@@ -113,12 +114,7 @@ static void scan_csv(struct csv_scan *cs)
     assert(f != NULL);
     char line[256];
     while (fgets(line, sizeof line, f) != NULL) {
-        if (strchr(line, '\n') == NULL) {
-            /* A row cut off when the hub was killed; it can only be last.
-             * TODO: remove once store startup recovery is implemented. */
-            assert(fgets(line, sizeof line, f) == NULL);
-            break;
-        }
+        assert(strchr(line, '\n') != NULL);
         if (strncmp(line, "wall_time,", 10) == 0) {
             cs->headers++;
             continue;
@@ -182,8 +178,15 @@ int main(int argc, char **argv)
 
     /* 3. Restart after a few failed attempts, over the stale socket. */
     sleep_ms(400);
+    char csv[64];
+    assert(snprintf(csv, sizeof csv, "%s/r.csv", tmpdir) < (int)sizeof csv);
+    FILE *f = fopen(csv, "a");
+    assert(f != NULL);
+    assert(fputs("2026-11-25T18:03", f) >= 0);
+    assert(fclose(f) == 0);
     hub = spawn("hub", hub_args, &hub_err);
-    wait_for(hub_err, "] START ", NULL, NULL, NULL, 0);
+    wait_for(hub_err, "] STORE_RECOVERED bytes=16 csv=r.csv\n", "] START ", NULL, NULL, 0);
+    wait_for(hub_err, "] START ", "STORE_RECOVERED", NULL, NULL, 0);
 
     /* 4. Reconnected after backing off, nothing lost from the ring. */
     char line[1024];
@@ -208,7 +211,7 @@ int main(int argc, char **argv)
     assert(fclose(hub_err) == 0);
     assert(wait_exit(hub) == 0);
 
-    /* 6. One header, and no seq missing across the kill. */
+    /* 6. One header, and no seq missing or repeated across the kill. */
     scan_csv(&cs);
     assert(cs.headers == 1);
     assert(cs.max_seq >= 20); /* readings from both hubs */
@@ -217,9 +220,8 @@ int main(int argc, char **argv)
             fprintf(stderr, "missing light seq %u\n", s);
         assert(cs.seen[s]);
     }
+    assert(cs.rows == (int)cs.max_seq + 1);
 
-    char csv[64];
-    assert(snprintf(csv, sizeof csv, "%s/r.csv", tmpdir) < (int)sizeof csv);
     assert(unlink(csv) == 0);
     assert(rmdir(tmpdir) == 0);
 

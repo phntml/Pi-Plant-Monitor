@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <sys/stat.h>
@@ -14,6 +15,7 @@
 #include <unistd.h>
 
 #define STORE_PATH_MAX 4096
+#define DAY_SECONDS    86400
 
 static const struct {
     uint32_t bit;
@@ -159,6 +161,144 @@ static int sync_fd(int fd)
     return 0;
 }
 
+static int64_t mono_ns(void)
+{
+    struct timespec ts;
+    /* CLOCK_MONOTONIC cannot fail with a valid pointer. */
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+/* Note one complete line (without its '\n') as its sensor's last row. The
+ * header and anything malformed are ignored. */
+static void note_row(struct store *s, const char *line, size_t len)
+{
+    char row[STORE_ROW_MAX];
+    if (len >= sizeof row)
+        return;
+    memcpy(row, line, len);
+    row[len] = '\0';
+
+    /* wall_time,mono_ns,sensor,seq,... */
+    char *p = strchr(row, ','), *end;
+    if (p == NULL)
+        return;
+    p++;
+    errno = 0;
+    long long mono = strtoll(p, &end, 10);
+    if (errno != 0 || end == p || *end != ',')
+        return;
+    char *name = end + 1;
+    p = strchr(name, ',');
+    if (p == NULL)
+        return;
+    *p++ = '\0';
+    if (*p < '0' || *p > '9') /* strtoull would accept a sign */
+        return;
+    unsigned long long seq = strtoull(p, &end, 10);
+    if (errno != 0 || *end != ',' || seq > UINT32_MAX)
+        return;
+
+    for (uint32_t id = SENSOR_LIGHT; id <= SENSOR_SOIL; id++) {
+        if (strcmp(name, sensor_kind_name(id)) == 0) {
+            s->last[id].valid = true;
+            s->last[id].seq = (uint32_t)seq;
+            s->last[id].mono_ns = mono;
+        }
+    }
+}
+
+/* Cut a partial last row off the file at path and note each sensor's last row
+ * (see store.h). A missing file, or one that is not a regular file, is left
+ * alone. Returns 0 or -errno. */
+static int recover_file(struct store *s, const char *path)
+{
+    struct stat st;
+    if (stat(path, &st) < 0)
+        return errno == ENOENT ? 0 : -errno;
+    if (!S_ISREG(st.st_mode))
+        return 0;
+    int fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+        return -errno;
+
+    int rc = 0;
+    char buf[8192];
+    size_t have = 0;  /* bytes in buf */
+    off_t total = 0;  /* bytes read from the file */
+    off_t good = 0;   /* file offset just after the last '\n' */
+    for (;;) {
+        ssize_t n = read(fd, buf + have, sizeof buf - have);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            rc = -errno;
+            goto out;
+        }
+        if (n == 0)
+            break;
+        have += (size_t)n;
+        total += n;
+
+        const char *p = buf, *nl;
+        while ((nl = memchr(p, '\n', have - (size_t)(p - buf))) != NULL) {
+            note_row(s, p, (size_t)(nl - p));
+            p = nl + 1;
+            good = total - (off_t)(have - (size_t)(p - buf));
+        }
+        have -= (size_t)(p - buf);
+        if (have == sizeof buf)
+            have = 0; /* far too long for a row: skip it */
+        else
+            memmove(buf, p, have);
+    }
+
+    if (good < total) {
+        int r;
+        do {
+            r = ftruncate(fd, good);
+        } while (r < 0 && errno == EINTR);
+        if (r < 0) {
+            rc = -errno;
+            goto out;
+        }
+        rc = sync_fd(fd);
+        if (rc < 0)
+            goto out;
+        log_warn(EV_STORE_RECOVERED, "bytes=%lld csv=%s", (long long)(total - good), path);
+    }
+
+out:
+    if (close(fd) < 0 && rc == 0)
+        rc = -errno;
+    return rc;
+}
+
+/* After recovery: forget rows from an earlier boot (see store.h). */
+static void forget_old_boot(struct store *s)
+{
+    int64_t now = mono_ns();
+    for (uint32_t id = SENSOR_LIGHT; id <= SENSOR_SOIL; id++)
+        if (s->last[id].mono_ns > now)
+            s->last[id].valid = false;
+}
+
+/* recover_file() for the daily file of the UTC date at t; sets day to it. */
+static int recover_day(struct store *s, time_t t, char day[STORE_DAY_LEN + 1])
+{
+    struct tm tm;
+    if (gmtime_r(&t, &tm) == NULL
+        || strftime(day, STORE_DAY_LEN + 1, "%Y-%m-%d", &tm) != STORE_DAY_LEN)
+        return -EOVERFLOW;
+    char path[STORE_PATH_MAX];
+    int n = snprintf(path, sizeof path, "%s/%s.csv", s->dir, day);
+    if (n < 0)
+        return -EIO;
+    if ((size_t)n >= sizeof path)
+        return -ENAMETOOLONG;
+    return recover_file(s, path);
+}
+
 /* Make day's file ("YYYY-MM-DD", not NUL-terminated) the open one. On failure
  * returns -errno and leaves no file open, so the next call tries again. */
 static int open_day(struct store *s, const char *day)
@@ -286,6 +426,10 @@ int store_init(struct store *s, const char *path)
     memset(s, 0, sizeof *s);
     s->active = &s->bufs[0];
 
+    int rc = recover_file(s, path);
+    if (rc < 0)
+        return rc;
+    forget_old_boot(s);
     s->fd = store_open(path);
     if (s->fd < 0)
         return s->fd;
@@ -303,14 +447,19 @@ int store_init_daily(struct store *s, const char *dir)
         return -errno;
 
     struct timespec now;
-    struct tm tm;
-    char today[STORE_DAY_LEN + 1];
+    char yesterday[STORE_DAY_LEN + 1] = "", today[STORE_DAY_LEN + 1];
     if (clock_gettime(CLOCK_REALTIME, &now) < 0)
         return -errno;
-    if (gmtime_r(&now.tv_sec, &tm) == NULL
-        || strftime(today, sizeof today, "%Y-%m-%d", &tm) != STORE_DAY_LEN)
-        return -EOVERFLOW;
-    int rc = open_day(s, today);
+    /* Today's last, so that its rows count as the newer ones. */
+    int rc = recover_day(s, now.tv_sec - DAY_SECONDS, yesterday);
+    if (rc < 0)
+        log_error(EV_STORE_ERROR, "op=recover csv=%s/%s.csv err=%s",
+                  dir, yesterday, strerror(-rc));
+    rc = recover_day(s, now.tv_sec, today);
+    if (rc < 0)
+        return rc;
+    forget_old_boot(s);
+    rc = open_day(s, today);
     if (rc < 0)
         return rc;
     return start_writer(s);
@@ -337,14 +486,6 @@ static uint64_t end_drop_episode(struct store *s)
     return n;
 }
 
-static int64_t mono_ns(void)
-{
-    struct timespec ts;
-    /* CLOCK_MONOTONIC cannot fail with a valid pointer. */
-    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
-}
-
 void store_set_policy(struct store *s, uint32_t rows, long ms)
 {
     pthread_mutex_lock(&s->mu);
@@ -365,6 +506,11 @@ int store_put(struct store *s, const struct msg_reading *r)
     int n = store_format_row(row, sizeof row, r);
     if (n < 0)
         return n;
+
+    /* Replayed and already stored? (sensor_id was checked by the format.) */
+    if (s->last[r->sensor_id].valid && r->seq <= s->last[r->sensor_id].seq
+        && r->mono_ns <= s->last[r->sensor_id].mono_ns)
+        return 0;
 
     /* Decide under the lock; log after dropping it. */
     bool early = false, drop = false, first_drop = false;

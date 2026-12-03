@@ -58,10 +58,9 @@
  * client. The first reading on a connection sets the starting point: a
  * restarted sensor starts again at 0, while a sensor reconnecting after a
  * hub restart continues its sequence, beginning with a replay of its recent
- * readings (see sensor_loop.h). Some of those may already be in the CSV from
- * before the restart, so readers must treat (sensor, seq) as a row's
- * identity; store startup recovery (not yet implemented) will drop replayed
- * readings that are already stored. After the first reading, a forward skip is
+ * readings (see sensor_loop.h). Those already in the CSV from before the
+ * restart are dropped by the store, which also repairs a partial last row at
+ * startup (see store.h). After the first reading, a forward skip is
  * logged as SEQ_GAP with the missing range and counted; the reading is still
  * stored. A seq that goes backwards (a duplicate or a confused sender) is
  * BAD_MSG reason=seq_regress and dropped.

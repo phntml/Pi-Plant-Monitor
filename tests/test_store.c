@@ -550,6 +550,219 @@ static void test_policy(void)
     assert(rmdir(dir) == 0);
 }
 
+static void write_file(const char *path, const char *data, size_t len)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    assert(fd >= 0);
+    assert(write(fd, data, len) == (ssize_t)len);
+    assert(close(fd) == 0);
+}
+
+static void put(struct store *s, uint32_t sensor, uint32_t seq, int64_t mono)
+{
+    struct msg_reading r = reading(sensor, seq, 1.0, 0);
+    r.mono_ns = mono;
+    assert(store_put(s, &r) == 0);
+}
+
+#define WALL "2026-11-25T18:03:07.412Z,"
+#define ROWS STORE_HEADER                 \
+             WALL "1000,light,6,1.00,\n"  \
+             WALL "1000,soil,2,1.00,\n"   \
+             WALL "2000,light,7,1.00,\n"
+
+/* Write `len` bytes of data to the CSV, then start and stop a store on it: the
+ * file must end up as `want`, with `bytes` logged as removed (0: no log at all,
+ * and the file not touched). */
+static void expect_recovery(const char *dir, const char *data, size_t len,
+                            const char *want, int bytes)
+{
+    char csv[64], logp[64], line[160];
+    assert(snprintf(csv, sizeof csv, "%s/r.csv", dir) < (int)sizeof csv);
+    assert(snprintf(logp, sizeof logp, "%s/log", dir) < (int)sizeof logp);
+    write_file(csv, data, len);
+    struct stat before, after;
+    assert(stat(csv, &before) == 0);
+    sleep_ms(20); /* so that any write would change the mtime */
+    assert(log_open(logp, "test_store") == 0);
+    atomic_store(&fsync_calls, 0);
+
+    static struct store s;
+    assert(store_init(&s, csv) == 0);
+    assert(store_shutdown(&s) == 0);
+    assert(log_close() == 0);
+
+    assert(file_size(csv) == (off_t)strlen(want));
+    expect_file(dir, "r.csv", want);
+    char *log = slurp(logp);
+    if (bytes == 0) {
+        assert(log[0] == '\0');
+        assert(atomic_load(&fsync_calls) == 0);
+        assert(stat(csv, &after) == 0);
+        assert(after.st_mtim.tv_sec == before.st_mtim.tv_sec
+               && after.st_mtim.tv_nsec == before.st_mtim.tv_nsec);
+    } else {
+        assert(snprintf(line, sizeof line, " STORE_RECOVERED bytes=%d csv=%s\n", bytes, csv)
+               < (int)sizeof line);
+        char *p = strstr(log, line);
+        assert(p != NULL);
+        assert(strchr(log, '\n') == p + strlen(line) - 1 && p[strlen(line)] == '\0');
+        assert(atomic_load(&fsync_calls) == 1);
+    }
+    free(log);
+    assert(unlink(logp) == 0);
+}
+
+/* Startup recovery: partial last rows are cut off, clean files are left alone,
+ * and replayed readings that are already stored are dropped. */
+static void test_recovery(void)
+{
+    char dir[] = "/tmp/test_store_rec-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char csv[64], logp[64];
+    assert(snprintf(csv, sizeof csv, "%s/r.csv", dir) < (int)sizeof csv);
+    assert(snprintf(logp, sizeof logp, "%s/log", dir) < (int)sizeof logp);
+
+    expect_recovery(dir, ROWS, strlen(ROWS), ROWS, 0);
+    expect_recovery(dir, STORE_HEADER, strlen(STORE_HEADER), STORE_HEADER, 0);
+
+    /* Cut at every point of the last row; only its '\n' missing counts too. */
+    const char *row = WALL "3000,light,8,1.00,";
+    for (size_t n = 1; n <= strlen(row); n++) {
+        char data[512];
+        int len = snprintf(data, sizeof data, "%s%.*s", ROWS, (int)n, row);
+        assert(len > 0 && len < (int)sizeof data);
+        expect_recovery(dir, data, (size_t)len, ROWS, (int)n);
+    }
+
+    expect_recovery(dir, "wall_ti", 7, STORE_HEADER, 7); /* partial header */
+
+    /* NUL bytes, as a power cut can leave; more than one read's worth. */
+    static char big[20000];
+    memcpy(big, ROWS, strlen(ROWS));
+    expect_recovery(dir, big, sizeof big, ROWS, (int)(sizeof big - strlen(ROWS)));
+
+    /* A file of many reads, with the cut far from the start. */
+    char *many = expected_rows(1000);
+    size_t full = strlen(many);
+    char *cut = malloc(full + 4);
+    assert(cut != NULL);
+    memcpy(cut, many, full);
+    memcpy(cut + full, "2026", 4);
+    expect_recovery(dir, many, full, many, 0);
+    expect_recovery(dir, cut, full + 4, many, 4);
+    free(cut);
+    /* Its last row was found as well. */
+    static struct store s;
+    assert(store_init(&s, csv) == 0);
+    put_rows(&s, &(uint32_t){ 990 }, 10);
+    assert(store_shutdown(&s) == 0);
+    expect_file(dir, "r.csv", many);
+    free(many);
+
+    /* Replays, per sensor, after a partial row whose own seq must not count. */
+    write_file(csv, ROWS WALL "3000,light,8,", strlen(ROWS WALL "3000,light,8,"));
+    assert(log_open(logp, "test_store") == 0);
+    assert(store_init(&s, csv) == 0);
+    put(&s, SENSOR_LIGHT, 6, 1000);
+    put(&s, SENSOR_LIGHT, 7, 2000);
+    put(&s, SENSOR_LIGHT, 8, 3000);
+    put(&s, SENSOR_SOIL, 2, 1000);
+    put(&s, SENSOR_SOIL, 3, 2000);
+    put(&s, SENSOR_LIGHT, 0, 4000); /* sensor restarted: new, not a replay */
+    assert(store_shutdown(&s) == 0);
+    expect_file(dir, "r.csv", ROWS
+                WALL "3000,light,8,1.00,\n"
+                WALL "2000,soil,3,1.00,\n"
+                WALL "4000,light,0,1.00,\n");
+
+    /* The last row counts, not the highest seq. */
+    assert(store_init(&s, csv) == 0);
+    put(&s, SENSOR_LIGHT, 0, 4000);
+    put(&s, SENSOR_LIGHT, 1, 5000);
+    assert(store_shutdown(&s) == 0);
+    expect_file(dir, "r.csv", ROWS
+                WALL "3000,light,8,1.00,\n"
+                WALL "2000,soil,3,1.00,\n"
+                WALL "4000,light,0,1.00,\n"
+                WALL "5000,light,1,1.00,\n");
+
+    /* A row from an earlier boot: the sensor's new seq 0 is not a replay. */
+#define OLD_BOOT STORE_HEADER WALL "9223372036854775807,light,500,1.00,\n"
+    write_file(csv, OLD_BOOT, strlen(OLD_BOOT));
+    assert(store_init(&s, csv) == 0);
+    put(&s, SENSOR_LIGHT, 0, 1000);
+    assert(store_shutdown(&s) == 0);
+    expect_file(dir, "r.csv", OLD_BOOT WALL "1000,light,0,1.00,\n");
+    assert(log_close() == 0);
+
+    assert(unlink(csv) == 0);
+    assert(unlink(logp) == 0);
+    assert(rmdir(dir) == 0);
+}
+
+/* Daily mode recovers yesterday's file and today's; today's rows are newer. */
+static void test_recovery_daily(void)
+{
+    char dir[] = "/tmp/test_store_recday-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    char logp[64], path[2][64], name[2][32], want[2][512];
+    assert(snprintf(logp, sizeof logp, "%s/log", dir) < (int)sizeof logp);
+
+    time_t now = time(NULL);
+    if (now % 86400 > 86400 - 5) { /* don't let midnight pass during the test */
+        sleep_ms(6000);
+        now = time(NULL);
+    }
+    struct msg_reading r[2][2]; /* [yesterday, today][light, soil or next light] */
+    for (int d = 0; d < 2; d++) {
+        time_t t = now - (1 - d) * 86400;
+        struct tm tm;
+        assert(gmtime_r(&t, &tm) != NULL);
+        assert(strftime(name[d], sizeof name[d], "%Y-%m-%d.csv", &tm) == 14);
+        assert(snprintf(path[d], sizeof path[d], "%s/%s", dir, name[d]) < (int)sizeof path[d]);
+        r[d][0] = reading(SENSOR_LIGHT, 10 + (uint32_t)d, 1.0, 0);
+        r[d][1] = reading(SENSOR_SOIL, 4 + (uint32_t)d, 1.0, 0);
+        char a[STORE_ROW_MAX], b[STORE_ROW_MAX];
+        for (int i = 0; i < 2; i++) {
+            r[d][i].timestamp_ns = (int64_t)t * 1000000000;
+            r[d][i].mono_ns = 1000 + d;
+        }
+        assert(store_format_row(a, sizeof a, &r[d][0]) > 0);
+        assert(store_format_row(b, sizeof b, &r[d][1]) > 0);
+        assert(snprintf(want[d], sizeof want[d], "%s%s%s", STORE_HEADER, a, b)
+               < (int)sizeof want[d]);
+        /* Yesterday: both rows, then a partial one. Today: light, part of soil. */
+        char data[600];
+        int n = d == 0 ? snprintf(data, sizeof data, "%s%.9s", want[d], a)
+                       : snprintf(data, sizeof data, "%s%s%.30s", STORE_HEADER, a, b);
+        assert(n > 0 && n < (int)sizeof data);
+        write_file(path[d], data, (size_t)n);
+    }
+
+    assert(log_open(logp, "test_store") == 0);
+    static struct store s;
+    assert(store_init_daily(&s, dir) == 0);
+    for (int d = 0; d < 2; d++)
+        for (int i = 0; i < 2; i++)
+            assert(store_put(&s, &r[d][i]) == 0); /* only today's soil is new */
+    assert(store_shutdown(&s) == 0);
+    assert(log_close() == 0);
+
+    char *log = slurp(logp);
+    char line[128];
+    for (int d = 0; d < 2; d++) {
+        expect_file(dir, name[d], want[d]);
+        assert(snprintf(line, sizeof line, " STORE_RECOVERED bytes=%d csv=%s\n",
+                        d == 0 ? 9 : 30, path[d]) < (int)sizeof line);
+        assert(strstr(log, line) != NULL);
+        assert(unlink(path[d]) == 0);
+    }
+    free(log);
+    assert(unlink(logp) == 0);
+    assert(rmdir(dir) == 0);
+}
+
 int main(void)
 {
     test_format();
@@ -558,6 +771,8 @@ int main(void)
     test_backpressure();
     test_daily();
     test_policy();
+    test_recovery();
+    test_recovery_daily();
     printf("test_store: all asserts passed\n");
     return 0;
 }

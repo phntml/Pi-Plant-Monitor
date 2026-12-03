@@ -51,12 +51,26 @@
  * retried: the kernel may have dropped the data, and a second fsync() would
  * then wrongly succeed.
  *
- * Row identity: (sensor, seq). After a hub restart, sensors replay their
- * recent readings, so the same (sensor, seq) can appear twice; readers must
- * treat later copies as duplicates. Startup recovery (not yet implemented)
- * will drop replayed readings that are already stored.
+ * Startup recovery (store_init, store_init_daily), before anything is appended:
  *
- * Not yet: retention, recovery.
+ *   - Partial last row: a hub killed mid-write can leave a file that does not
+ *     end in '\n'. It is truncated to its last complete row, fsynced, and
+ *     logged as STORE_RECOVERED bytes=<removed> csv=<path>. A file that ends in
+ *     '\n' is only read, and nothing is logged.
+ *   - Replayed readings: after a hub restart, sensors resend their recent
+ *     readings. The last row of each sensor is read from the CSV, and
+ *     store_put() drops a reading whose seq and mono_ns are both at or below
+ *     that row's. seq alone is not enough: it restarts at 0 with the sensor
+ *     process, whose readings are new and have a later mono_ns. A row with a
+ *     mono_ns still in the future is from an earlier boot (CLOCK_MONOTONIC
+ *     restarted), so it cannot be replayed and is ignored. Not covered: if the
+ *     hub starts later into this boot than that row was into its own, readings
+ *     taken earlier in this boot than that mono_ns can be dropped.
+ *
+ * Daily mode recovers yesterday's file (if there is one) and then today's, as
+ * readings replayed just after midnight belong to yesterday.
+ *
+ * Not yet: retention.
  */
 
 #define STORE_HEADER  "wall_time,mono_ns,sensor,seq,value,flags\n"
@@ -123,11 +137,19 @@ struct store {
     int write_err;             /* first failed open, write or fsync's -errno, else 0 */
     uint32_t flush_rows;       /* policy: 0 = no row limit */
     int64_t flush_ns;          /* policy: 0 = any age is due */
+    /* Each sensor's last stored row at startup, by sensor_id; [0] unused. Set
+     * during init, then only read. */
+    struct {
+        bool valid;
+        uint32_t seq;
+        int64_t mono_ns;
+    } last[SENSOR_SOIL + 1];
 };
 
 /*
- * store_open(path) and start the writer thread. The thread inherits the
- * caller's signal mask, so block any signals it must not receive first.
+ * Recover path (see above), store_open() it and start the writer thread. The
+ * thread inherits the caller's signal mask, so block any signals it must not
+ * receive first.
  * s must stay valid until store_shutdown(). Returns 0 or -errno.
  */
 int store_init(struct store *s, const char *path);
@@ -135,6 +157,7 @@ int store_init(struct store *s, const char *path);
 /*
  * Like store_init(), but write daily files in dir (see above). Creates dir if
  * missing (not its parents) and opens today's file, so a bad dir fails here.
+ * Failing to recover yesterday's file is only logged (STORE_ERROR op=recover).
  * dir is not copied; it must stay valid until store_shutdown().
  *
  * If a later day's file can't be opened, that is logged as STORE_ERROR
@@ -151,7 +174,8 @@ void store_set_policy(struct store *s, uint32_t rows, long ms);
 
 /*
  * Format r and copy it into the active buffer, handing the buffer to the
- * writer if that reaches the row limit. Never waits on I/O. Returns 0,
+ * writer if that reaches the row limit. Never waits on I/O. Returns 0 (also
+ * for a replayed reading that is already stored, which is dropped),
  * -EINVAL for an unknown sensor_id, or -ENOBUFS if the row was dropped
  * because both buffers are full (already logged).
  */
