@@ -34,8 +34,11 @@
  * working directory, so hub.sock and the hub's default CSV directory are
  * relative to wherever the supervisor was started.
  *
+ * SIGCHLD is blocked and taken synchronously with the stop signals; on each
+ * one every exited child is reaped (waitpid(-1)), so none stays a zombie.
+ *
  * Each child is logged as CHILD_STARTED once its exec has succeeded, and as
- * CHILD_EXIT when reaped. If any child cannot be started, or the hub does not
+ * CHILD_EXITED when reaped. If any child cannot be started, or the hub does not
  * come up, the ones already running are stopped and the supervisor exits 1.
  *
  * On SIGTERM/SIGINT the children are stopped in reverse order of dependency:
@@ -110,31 +113,50 @@ static int64_t mono_ms(void)
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-/* Collect every child that has exited. */
+/* Log one reaped child: code=N if it exited, sig=NAME if a signal killed it. */
+static void log_child_exit(const char *name, pid_t pid, int status)
+{
+    if (WIFEXITED(status)) {
+        log_event(WEXITSTATUS(status) == 0 ? LOG_LEVEL_INFO : LOG_LEVEL_WARN, EV_CHILD_EXITED,
+                  "name=%s pid=%ld code=%d", name, (long)pid, WEXITSTATUS(status));
+        return;
+    }
+    int sig = WTERMSIG(status);
+    const char *sname = sigabbrev_np(sig);
+    char num[16];
+    if (sname == NULL) {
+        snprintf(num, sizeof num, "%d", sig);
+        sname = num;
+    }
+    log_warn(EV_CHILD_EXITED, "name=%s pid=%ld sig=%s%s", name, (long)pid, sname,
+             WCOREDUMP(status) ? " core=1" : "");
+}
+
+/*
+ * Reap every child that has exited. SIGCHLDs coalesce, so one signal may stand
+ * for several deaths; waitpid(-1) also collects any child the table does not
+ * know, so no zombie is left behind.
+ */
 static void reap_children(void)
 {
-    for (int i = 0; i < CHILD_COUNT; i++) {
-        struct child *c = &children[i];
-        if (c->pid == 0)
-            continue;
+    for (;;) {
         int status;
-        pid_t rc = waitpid(c->pid, &status, WNOHANG);
-        if (rc == 0)
-            continue;
-        if (rc < 0) {
-            log_error(EV_SYSCALL_FAIL, "op=waitpid name=%s pid=%ld err=%s",
-                      c->name, (long)c->pid, strerror(errno));
-            if (errno == ECHILD)
-                c->pid = 0; /* not ours any more; never signal this pid */
-            continue;
+        pid_t pid = waitpid(-1, &status, WNOHANG);
+        if (pid == 0 || (pid < 0 && errno == ECHILD))
+            return; /* none left to reap */
+        if (pid < 0) {
+            log_error(EV_SYSCALL_FAIL, "op=waitpid err=%s", strerror(errno));
+            return;
         }
-        if (WIFEXITED(status))
-            log_event(WEXITSTATUS(status) == 0 ? LOG_LEVEL_INFO : LOG_LEVEL_WARN, EV_CHILD_EXIT,
-                      "name=%s pid=%ld code=%d", c->name, (long)c->pid, WEXITSTATUS(status));
-        else
-            log_warn(EV_CHILD_EXIT, "name=%s pid=%ld sig=%d",
-                     c->name, (long)c->pid, WTERMSIG(status));
-        c->pid = 0;
+        const char *name = "unknown";
+        for (int i = 0; i < CHILD_COUNT; i++) {
+            if (children[i].pid == pid) {
+                name = children[i].name;
+                children[i].pid = 0;
+                break;
+            }
+        }
+        log_child_exit(name, pid, status);
     }
 }
 

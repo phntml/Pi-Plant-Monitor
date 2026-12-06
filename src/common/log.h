@@ -53,7 +53,7 @@ enum log_level {
     X(HEARTBEAT)        /* periodic liveness record */                        \
     X(HEARTBEAT_MISSED) /* a peer's heartbeat is overdue */                   \
     X(CHILD_SPAWN)      /* supervisor started a child */                      \
-    X(CHILD_EXIT)       /* supervisor reaped a child (exit status / signal) */\
+    X(CHILD_EXIT)       /* unused; superseded by CHILD_EXITED */              \
     X(CHILD_RESTART)    /* supervisor is restarting a child */                \
     X(CONNECT)          /* peer connected to a socket */                      \
     X(DISCONNECT)       /* peer closed or lost its connection */              \
@@ -73,7 +73,8 @@ enum log_level {
     X(SENSOR_STALE)     /* no good reading from a sensor within its timeout */ \
     X(SENSOR_RECOVERED) /* good readings are back after SENSOR_STALE */ \
     X(STORE_RECOVERED)  /* startup cut a partial last row off a CSV; bytes= */ \
-    X(CHILD_STARTED)    /* supervisor exec'd a child; name= pid= */
+    X(CHILD_STARTED)    /* supervisor exec'd a child; name= pid= */ \
+    X(CHILD_EXITED)     /* supervisor reaped a child; name= pid= code=|sig= */
 
 #define LOG_EVENT_ENUM_(name) EV_##name,
 enum log_ev {
