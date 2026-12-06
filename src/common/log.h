@@ -72,7 +72,8 @@ enum log_level {
     X(HUB_RECONNECTED)  /* sensor reconnected and replayed its buffer */ \
     X(SENSOR_STALE)     /* no good reading from a sensor within its timeout */ \
     X(SENSOR_RECOVERED) /* good readings are back after SENSOR_STALE */ \
-    X(STORE_RECOVERED)  /* startup cut a partial last row off a CSV; bytes= */
+    X(STORE_RECOVERED)  /* startup cut a partial last row off a CSV; bytes= */ \
+    X(CHILD_STARTED)    /* supervisor exec'd a child; name= pid= */
 
 #define LOG_EVENT_ENUM_(name) EV_##name,
 enum log_ev {

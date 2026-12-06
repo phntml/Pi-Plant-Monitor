@@ -1,4 +1,428 @@
-int main(void)
+#define _GNU_SOURCE /* getopt_long, pipe2 */
+
+#include <errno.h>
+#include <fcntl.h>
+#include <getopt.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "log.h"
+#include "sock.h"
+
+/*
+ * Supervisor: starts every other process of the system from a static table
+ * and stays their parent.
+ *
+ * Usage: supervisor [--backend=real|fake]
+ *
+ *   --backend   passed to both sensors (default: real, as theirs)
+ *
+ * Children are started in table order. The hub comes first, and the sensors
+ * only once it accepts connections, because a sensor exits if its first
+ * connect fails. The check is a connection of our own, which the hub logs as
+ * a client that connects and leaves (sensor=unknown).
+ *
+ * The binaries are found next to the supervisor's own. Children inherit its
+ * working directory, so hub.sock and the hub's default CSV directory are
+ * relative to wherever the supervisor was started.
+ *
+ * Each child is logged as CHILD_STARTED once its exec has succeeded, and as
+ * CHILD_EXIT when reaped. If any child cannot be started, or the hub does not
+ * come up, the ones already running are stopped and the supervisor exits 1.
+ *
+ * On SIGTERM/SIGINT the children are stopped in reverse order of dependency:
+ * the sensors, then the hub, so it stores their last readings. A child that
+ * ignores SIGTERM for STOP_TIMEOUT_MS is killed.
+ *
+ * Exit codes:
+ *   0  clean exit (SIGTERM/SIGINT, every child stopped when asked)
+ *   1  runtime failure (a child could not be started or had to be killed)
+ *   2  usage error
+ *
+ * Not yet: restarting children that die, heartbeat timeouts.
+ */
+
+#define EXIT_OK      0
+#define EXIT_RUNTIME 1
+#define EXIT_USAGE   2
+
+#define HUB_SOCKET           "hub.sock"
+#define HEARTBEAT_TIMEOUT_MS 10000L /* design doc: hang timeout */
+#define HUB_READY_TIMEOUT_MS 10000L
+#define HUB_POLL_MS          10L
+#define STOP_TIMEOUT_MS      10000L
+
+#define CHILD_ARGV_MAX 8
+
+struct child {
+    const char *name;
+    const char *path;           /* relative to the supervisor's own directory */
+    char *argv[CHILD_ARGV_MAX]; /* argv[0] first, NULL-terminated */
+    long heartbeat_timeout_ms;  /* not enforced yet */
+    pid_t pid;                  /* 0: not running */
+    unsigned restarts;          /* always 0 until restarting is implemented */
+};
+
+static char backend_arg[32] = "--backend=real"; /* set from --backend */
+
+/* In start order. */
+enum { CHILD_HUB, CHILD_LIGHT, CHILD_SOIL, CHILD_COUNT };
+static struct child children[CHILD_COUNT] = {
+    [CHILD_HUB] = {
+        .name = "hub", .path = "hub",
+        .argv = { "hub", "--socket=" HUB_SOCKET, NULL },
+        .heartbeat_timeout_ms = HEARTBEAT_TIMEOUT_MS,
+    },
+    [CHILD_LIGHT] = {
+        .name = "light_proc", .path = "light_proc",
+        .argv = { "light_proc", "--socket=" HUB_SOCKET, backend_arg, NULL },
+        .heartbeat_timeout_ms = HEARTBEAT_TIMEOUT_MS,
+    },
+    [CHILD_SOIL] = {
+        .name = "soil_proc", .path = "soil_proc",
+        .argv = { "soil_proc", "--socket=" HUB_SOCKET, backend_arg, NULL },
+        .heartbeat_timeout_ms = HEARTBEAT_TIMEOUT_MS,
+    },
+};
+
+static sigset_t handled;   /* SIGTERM, SIGINT, SIGCHLD: blocked, taken by next_signal() */
+static sigset_t orig_mask; /* restored in children */
+static int stop_signal;    /* SIGTERM or SIGINT once received */
+
+static void usage(FILE *out)
 {
+    fprintf(out, "usage: supervisor [--backend=real|fake]  (default: real)\n");
+}
+
+static int64_t mono_ms(void)
+{
+    struct timespec ts;
+    /* CLOCK_MONOTONIC cannot fail with a valid pointer. */
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Collect every child that has exited. */
+static void reap_children(void)
+{
+    for (int i = 0; i < CHILD_COUNT; i++) {
+        struct child *c = &children[i];
+        if (c->pid == 0)
+            continue;
+        int status;
+        pid_t rc = waitpid(c->pid, &status, WNOHANG);
+        if (rc == 0)
+            continue;
+        if (rc < 0) {
+            log_error(EV_SYSCALL_FAIL, "op=waitpid name=%s pid=%ld err=%s",
+                      c->name, (long)c->pid, strerror(errno));
+            if (errno == ECHILD)
+                c->pid = 0; /* not ours any more; never signal this pid */
+            continue;
+        }
+        if (WIFEXITED(status))
+            log_event(WEXITSTATUS(status) == 0 ? LOG_LEVEL_INFO : LOG_LEVEL_WARN, EV_CHILD_EXIT,
+                      "name=%s pid=%ld code=%d", c->name, (long)c->pid, WEXITSTATUS(status));
+        else
+            log_warn(EV_CHILD_EXIT, "name=%s pid=%ld sig=%d",
+                     c->name, (long)c->pid, WTERMSIG(status));
+        c->pid = 0;
+    }
+}
+
+/*
+ * Sleep until a handled signal arrives, or for timeout_ms (-1: no limit), and
+ * act on it: reap children, or record the stop request. Returns 0 or -errno.
+ */
+static int next_signal(int64_t timeout_ms)
+{
+    int sig;
+    if (timeout_ms < 0) {
+        sig = sigwaitinfo(&handled, NULL);
+    } else {
+        struct timespec ts = { .tv_sec = timeout_ms / 1000,
+                               .tv_nsec = (timeout_ms % 1000) * 1000000 };
+        sig = sigtimedwait(&handled, NULL, &ts);
+    }
+    if (sig < 0) {
+        if (errno == EAGAIN || errno == EINTR)
+            return 0;
+        int err = errno;
+        log_error(EV_SYSCALL_FAIL, "op=sigwait err=%s", strerror(err));
+        return -err;
+    }
+    if (sig == SIGCHLD) {
+        reap_children();
+    } else if (stop_signal == 0) {
+        stop_signal = sig;
+        log_info(EV_SIGNAL, "sig=%s", sig == SIGTERM ? "TERM" : "INT");
+    }
     return 0;
+}
+
+/* Directory holding the supervisor's own binary. Returns 0 or -errno. */
+static int own_dir(char *buf, size_t size)
+{
+    ssize_t n = readlink("/proc/self/exe", buf, size);
+    if (n < 0)
+        return -errno;
+    if ((size_t)n >= size)
+        return -ENAMETOOLONG;
+    buf[n] = '\0';
+    char *slash = strrchr(buf, '/');
+    if (slash == NULL)
+        return -EINVAL;
+    *slash = '\0';
+    return 0;
+}
+
+/*
+ * Fork and exec one child. The child reports a failed exec through a
+ * close-on-exec pipe; a successful exec closes it, which we read as EOF.
+ * Returns 0 or -errno, already logged.
+ */
+static int start_child(struct child *c, const char *dir)
+{
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof path, "%s/%s", dir, c->path);
+    if (n < 0 || (size_t)n >= sizeof path) {
+        log_error(EV_SYSCALL_FAIL, "op=exec name=%s err=%s", c->name, strerror(ENAMETOOLONG));
+        return -ENAMETOOLONG;
+    }
+
+    int pfd[2];
+    if (pipe2(pfd, O_CLOEXEC) < 0) {
+        int err = errno;
+        log_error(EV_SYSCALL_FAIL, "op=pipe2 name=%s err=%s", c->name, strerror(err));
+        return -err;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        int err = errno;
+        log_error(EV_SYSCALL_FAIL, "op=fork name=%s err=%s", c->name, strerror(err));
+        (void)sock_close(pfd[0]);
+        (void)sock_close(pfd[1]);
+        return -err;
+    }
+    if (pid == 0) {
+        int err;
+        if (sigprocmask(SIG_SETMASK, &orig_mask, NULL) == 0)
+            execv(path, c->argv);
+        err = errno;
+        /* If this write fails too, the parent still sees us exit 127. */
+        ssize_t w = write(pfd[1], &err, sizeof err);
+        (void)w;
+        _exit(127);
+    }
+    c->pid = pid;
+    (void)sock_close(pfd[1]);
+
+    int child_err = 0;
+    ssize_t got;
+    do {
+        got = read(pfd[0], &child_err, sizeof child_err);
+    } while (got < 0 && errno == EINTR);
+    int read_err = errno;
+    (void)sock_close(pfd[0]);
+
+    if (got != 0) {
+        int err = got == (ssize_t)sizeof child_err ? child_err : got < 0 ? read_err : EIO;
+        log_error(EV_SYSCALL_FAIL, "op=exec name=%s path=%s err=%s",
+                  c->name, path, strerror(err));
+        return -err; /* the caller's stop_children() reaps it */
+    }
+    log_info(EV_CHILD_STARTED, "name=%s pid=%ld", c->name, (long)pid);
+    return 0;
+}
+
+/*
+ * Wait until the hub accepts connections. The caller removed any old socket
+ * file, so one that appears now is this hub's. Returns 0 when ready or when
+ * asked to stop, else -errno, already logged.
+ */
+static int wait_hub_ready(void)
+{
+    int64_t deadline = mono_ms() + HUB_READY_TIMEOUT_MS;
+    while (stop_signal == 0) {
+        if (children[CHILD_HUB].pid == 0) {
+            log_error(EV_SYSCALL_FAIL, "op=wait_hub err=hub exited during startup");
+            return -ECHILD;
+        }
+        /* The file exists slightly before the hub listens, so also connect. */
+        if (access(HUB_SOCKET, F_OK) == 0) {
+            int fd = sock_connect(HUB_SOCKET);
+            if (fd >= 0) {
+                (void)sock_close(fd);
+                return 0;
+            }
+        }
+        if (mono_ms() >= deadline) {
+            log_error(EV_SYSCALL_FAIL, "op=wait_hub socket=%s err=%s",
+                      HUB_SOCKET, strerror(ETIMEDOUT));
+            return -ETIMEDOUT;
+        }
+        int rc = next_signal(HUB_POLL_MS);
+        if (rc < 0)
+            return rc;
+    }
+    return 0;
+}
+
+static int start_all(const char *dir)
+{
+    if (unlink(HUB_SOCKET) < 0 && errno != ENOENT) {
+        int err = errno;
+        log_error(EV_SYSCALL_FAIL, "op=unlink socket=%s err=%s", HUB_SOCKET, strerror(err));
+        return -err;
+    }
+    for (int i = 0; i < CHILD_COUNT && stop_signal == 0; i++) {
+        int rc = start_child(&children[i], dir);
+        if (rc == 0 && i == CHILD_HUB)
+            rc = wait_hub_ready();
+        if (rc < 0)
+            return rc;
+    }
+    return 0;
+}
+
+static bool any_running(int first, int last)
+{
+    for (int i = first; i <= last; i++)
+        if (children[i].pid != 0)
+            return true;
+    return false;
+}
+
+static void signal_children(int first, int last, int sig)
+{
+    for (int i = first; i <= last; i++) {
+        struct child *c = &children[i];
+        /* pid is cleared only when reaped, so it cannot have been reused. */
+        if (c->pid != 0 && kill(c->pid, sig) < 0)
+            log_error(EV_SYSCALL_FAIL, "op=kill name=%s pid=%ld sig=%d err=%s",
+                      c->name, (long)c->pid, sig, strerror(errno));
+    }
+}
+
+/* Stop children[first..last] and wait for them. Returns 0, or -1 if any had
+ * to be killed or could not be waited for. */
+static int stop_children(int first, int last)
+{
+    int result = 0;
+    const int sigs[] = { SIGTERM, SIGKILL };
+    for (size_t s = 0; s < sizeof sigs / sizeof sigs[0]; s++) {
+        if (!any_running(first, last))
+            break;
+        if (sigs[s] == SIGKILL) {
+            result = -1;
+            for (int i = first; i <= last; i++)
+                if (children[i].pid != 0)
+                    log_error(EV_SIGNAL, "name=%s pid=%ld sig=KILL reason=stop_timeout",
+                              children[i].name, (long)children[i].pid);
+        }
+        signal_children(first, last, sigs[s]);
+        int64_t deadline = mono_ms() + STOP_TIMEOUT_MS;
+        while (any_running(first, last)) {
+            int64_t left = deadline - mono_ms();
+            if (left <= 0 || next_signal(left) < 0)
+                break;
+        }
+    }
+    return any_running(first, last) ? -1 : result;
+}
+
+static int setup_signals(void)
+{
+    /* An inherited SIG_IGN would make the kernel reap children itself. */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = SIG_DFL;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGCHLD, &sa, NULL) < 0)
+        return -errno;
+
+    sigemptyset(&handled);
+    sigaddset(&handled, SIGTERM);
+    sigaddset(&handled, SIGINT);
+    sigaddset(&handled, SIGCHLD);
+    if (sigprocmask(SIG_BLOCK, &handled, &orig_mask) < 0)
+        return -errno;
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    static const struct option opts[] = {
+        { "backend", required_argument, NULL, 'b' },
+        { "help",    no_argument,       NULL, 'h' },
+        { NULL, 0, NULL, 0 },
+    };
+    const char *backend = "real";
+
+    int opt;
+    while ((opt = getopt_long(argc, argv, "", opts, NULL)) != -1) {
+        switch (opt) {
+        case 'b':
+            backend = optarg;
+            break;
+        case 'h':
+            usage(stdout);
+            return EXIT_OK;
+        default: /* getopt_long already printed the reason */
+            usage(stderr);
+            return EXIT_USAGE;
+        }
+    }
+    if (optind < argc) {
+        fprintf(stderr, "supervisor: unexpected argument '%s'\n", argv[optind]);
+        usage(stderr);
+        return EXIT_USAGE;
+    }
+    if (strcmp(backend, "real") != 0 && strcmp(backend, "fake") != 0) {
+        fprintf(stderr, "supervisor: invalid --backend value '%s'\n", backend);
+        usage(stderr);
+        return EXIT_USAGE;
+    }
+    snprintf(backend_arg, sizeof backend_arg, "--backend=%s", backend);
+
+    if (log_open(NULL, "supervisor") < 0)
+        return EXIT_RUNTIME;
+
+    int rc = setup_signals();
+    if (rc < 0) {
+        log_error(EV_SYSCALL_FAIL, "op=setup_signals err=%s", strerror(-rc));
+        return EXIT_RUNTIME;
+    }
+    char dir[PATH_MAX];
+    rc = own_dir(dir, sizeof dir);
+    if (rc < 0) {
+        log_error(EV_SYSCALL_FAIL, "op=readlink path=/proc/self/exe err=%s", strerror(-rc));
+        return EXIT_RUNTIME;
+    }
+    log_info(EV_START, "children=%d backend=%s bindir=%s", CHILD_COUNT, backend, dir);
+
+    int exit_code = EXIT_OK;
+    rc = start_all(dir);
+    while (rc == 0 && stop_signal == 0)
+        rc = next_signal(-1);
+    if (rc < 0)
+        exit_code = EXIT_RUNTIME;
+
+    /* Sensors first, so the hub is still there for their last readings. */
+    if (stop_children(CHILD_LIGHT, CHILD_SOIL) < 0)
+        exit_code = EXIT_RUNTIME;
+    if (stop_children(CHILD_HUB, CHILD_HUB) < 0)
+        exit_code = EXIT_RUNTIME;
+    if (exit_code == EXIT_OK)
+        log_info(EV_STOP, NULL);
+    return exit_code;
 }
