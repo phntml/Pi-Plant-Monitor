@@ -54,7 +54,7 @@ enum log_level {
     X(HEARTBEAT_MISSED) /* a peer's heartbeat is overdue */                   \
     X(CHILD_SPAWN)      /* supervisor started a child */                      \
     X(CHILD_EXIT)       /* unused; superseded by CHILD_EXITED */              \
-    X(CHILD_RESTART)    /* supervisor is restarting a child */                \
+    X(CHILD_RESTART)    /* supervisor scheduled a restart; name= attempt= delay_ms= */ \
     X(CONNECT)          /* peer connected to a socket */                      \
     X(DISCONNECT)       /* peer closed or lost its connection */              \
     X(BAD_MSG)          /* malformed or unexpected message received */        \

@@ -45,12 +45,20 @@
  * the sensors, then the hub, so it stores their last readings. A child that
  * ignores SIGTERM for STOP_TIMEOUT_MS is killed.
  *
+ * A child that dies while the system runs is restarted after a delay: 1s
+ * after its first death, doubling with each consecutive one, at most 60s.
+ * Each restart is logged as CHILD_RESTART name= attempt=N delay_ms=M when it
+ * is scheduled. A child that ran for RESTART_RESET_MS before dying counts as
+ * healthy again and restarts from attempt 1. Children that die during
+ * shutdown, or after a startup failure, are not restarted. A restarted hub is
+ * not waited for: the sensors reconnect on their own.
+ *
  * Exit codes:
  *   0  clean exit (SIGTERM/SIGINT, every child stopped when asked)
  *   1  runtime failure (a child could not be started or had to be killed)
  *   2  usage error
  *
- * Not yet: restarting children that die, heartbeat timeouts.
+ * Not yet: heartbeat timeouts.
  */
 
 #define EXIT_OK      0
@@ -62,6 +70,9 @@
 #define HUB_READY_TIMEOUT_MS 10000L
 #define HUB_POLL_MS          10L
 #define STOP_TIMEOUT_MS      10000L
+#define RESTART_MIN_MS       1000L  /* delay before the first restart */
+#define RESTART_MAX_MS       60000L /* cap on the doubling delay */
+#define RESTART_RESET_MS     60000L /* uptime after which failures reset */
 
 #define CHILD_ARGV_MAX 8
 
@@ -71,7 +82,10 @@ struct child {
     char *argv[CHILD_ARGV_MAX]; /* argv[0] first, NULL-terminated */
     long heartbeat_timeout_ms;  /* not enforced yet */
     pid_t pid;                  /* 0: not running */
-    unsigned restarts;          /* always 0 until restarting is implemented */
+    unsigned restarts;          /* total restarts scheduled */
+    unsigned failures;          /* consecutive deaths; drives the delay */
+    int64_t started_ms;         /* mono_ms() of the last successful start */
+    int64_t restart_at_ms;      /* mono_ms() of the pending restart; 0: none */
 };
 
 static char backend_arg[32] = "--backend=real"; /* set from --backend */
@@ -99,6 +113,7 @@ static struct child children[CHILD_COUNT] = {
 static sigset_t handled;   /* SIGTERM, SIGINT, SIGCHLD: blocked, taken by next_signal() */
 static sigset_t orig_mask; /* restored in children */
 static int stop_signal;    /* SIGTERM or SIGINT once received */
+static bool stopping;      /* stopping children: do not restart them */
 
 static void usage(FILE *out)
 {
@@ -133,6 +148,27 @@ static void log_child_exit(const char *name, pid_t pid, int status)
 }
 
 /*
+ * Schedule a restart of a dead child, with a delay of RESTART_MIN_MS doubled
+ * for each consecutive earlier failure, capped at RESTART_MAX_MS.
+ */
+static void schedule_restart(struct child *c)
+{
+    int64_t now = mono_ms();
+    if (c->started_ms != 0 && now - c->started_ms >= RESTART_RESET_MS)
+        c->failures = 0;
+    int64_t delay = RESTART_MIN_MS;
+    for (unsigned i = 0; i < c->failures && delay < RESTART_MAX_MS; i++)
+        delay *= 2;
+    if (delay > RESTART_MAX_MS)
+        delay = RESTART_MAX_MS;
+    c->failures++;
+    c->restarts++;
+    c->restart_at_ms = now + delay;
+    log_warn(EV_CHILD_RESTART, "name=%s attempt=%u delay_ms=%lld",
+             c->name, c->failures, (long long)delay);
+}
+
+/*
  * Reap every child that has exited. SIGCHLDs coalesce, so one signal may stand
  * for several deaths; waitpid(-1) also collects any child the table does not
  * know, so no zombie is left behind.
@@ -148,15 +184,17 @@ static void reap_children(void)
             log_error(EV_SYSCALL_FAIL, "op=waitpid err=%s", strerror(errno));
             return;
         }
-        const char *name = "unknown";
+        struct child *c = NULL;
         for (int i = 0; i < CHILD_COUNT; i++) {
             if (children[i].pid == pid) {
-                name = children[i].name;
-                children[i].pid = 0;
+                c = &children[i];
+                c->pid = 0;
                 break;
             }
         }
-        log_child_exit(name, pid, status);
+        log_child_exit(c != NULL ? c->name : "unknown", pid, status);
+        if (c != NULL && !stopping)
+            schedule_restart(c);
     }
 }
 
@@ -262,6 +300,7 @@ static int start_child(struct child *c, const char *dir)
                   c->name, path, strerror(err));
         return -err; /* the caller's stop_children() reaps it */
     }
+    c->started_ms = mono_ms();
     log_info(EV_CHILD_STARTED, "name=%s pid=%ld", c->name, (long)pid);
     return 0;
 }
@@ -314,6 +353,39 @@ static int start_all(const char *dir)
             return rc;
     }
     return 0;
+}
+
+/* ms until the earliest pending restart is due (0 if overdue), or -1 if none. */
+static int64_t next_restart_wait(void)
+{
+    int64_t wait = -1, now = mono_ms();
+    for (int i = 0; i < CHILD_COUNT; i++) {
+        int64_t at = children[i].restart_at_ms;
+        if (at == 0)
+            continue;
+        int64_t left = at > now ? at - now : 0;
+        if (wait < 0 || left < wait)
+            wait = left;
+    }
+    return wait;
+}
+
+/*
+ * Restart every child whose restart is due. A failed restart is not fatal: a
+ * failed exec is reaped as an exit 127 and rescheduled there; a failed
+ * pipe2/fork left no child, so it is rescheduled here.
+ */
+static void run_restarts(const char *dir)
+{
+    int64_t now = mono_ms();
+    for (int i = 0; i < CHILD_COUNT && stop_signal == 0; i++) {
+        struct child *c = &children[i];
+        if (c->restart_at_ms == 0 || now < c->restart_at_ms)
+            continue;
+        c->restart_at_ms = 0;
+        if (start_child(c, dir) < 0 && c->pid == 0)
+            schedule_restart(c);
+    }
 }
 
 static bool any_running(int first, int last)
@@ -434,10 +506,15 @@ int main(int argc, char **argv)
 
     int exit_code = EXIT_OK;
     rc = start_all(dir);
-    while (rc == 0 && stop_signal == 0)
-        rc = next_signal(-1);
+    while (rc == 0 && stop_signal == 0) {
+        rc = next_signal(next_restart_wait());
+        if (rc == 0)
+            run_restarts(dir);
+    }
     if (rc < 0)
         exit_code = EXIT_RUNTIME;
+
+    stopping = true;
 
     /* Sensors first, so the hub is still there for their last readings. */
     if (stop_children(CHILD_LIGHT, CHILD_SOIL) < 0)

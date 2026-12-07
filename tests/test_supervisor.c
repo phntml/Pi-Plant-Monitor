@@ -3,12 +3,16 @@
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 /*
@@ -24,7 +28,14 @@
  * Child deaths: kill -9 on each child in turn must produce CHILD_EXITED with
  * its name, pid and sig=KILL, and the child must already be reaped: a zombie
  * still answers kill(pid, 0), a reaped child gives ESRCH. The supervisor keeps
- * running, and afterwards stops cleanly with nothing left to reap.
+ * running and restarts each one: CHILD_RESTART attempt=1 delay_ms=1000, then
+ * CHILD_STARTED with a new pid that is again its child. Afterwards all three
+ * restarted children stop cleanly.
+ *
+ * Crash loop: with a light_proc that crashes on every start, the supervisor
+ * restarts it with attempt=1,2,3 and delay_ms=1000,2000,4000, and the starts
+ * are at least that far apart, at increasing intervals. The other children
+ * are never restarted, and the supervisor still stops cleanly.
  */
 
 #define CHILDREN 3
@@ -64,27 +75,57 @@ static void remove_csvs(void)
 }
 
 static char prog[512]; /* absolute path of the supervisor */
+static char bindir[512]; /* directory holding prog and the real children */
+
+static long long mono_ms(void)
+{
+    struct timespec ts;
+    assert(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Read lines from err until one contains want (echoing them); returns it in
+ * line. */
+static void read_until(FILE *err, const char *want, char *line, size_t size)
+{
+    do {
+        assert(fgets(line, (int)size, err) != NULL); /* supervisor must not exit */
+        fputs(line, stderr);
+    } while (strstr(line, want) == NULL);
+}
+
+/* Start the supervisor at path in tmpdir; its stderr is returned. */
+static pid_t spawn_supervisor(const char *path, FILE **err)
+{
+    int pfd[2];
+    assert(pipe(pfd) == 0);
+    pid_t parent = getpid();
+    pid_t sup = fork();
+    assert(sup >= 0);
+    if (sup == 0) {
+        /* If a failed assert kills the test, stop the supervisor too, rather
+         * than leave it restarting children and holding the output open. */
+        if (prctl(PR_SET_PDEATHSIG, SIGTERM) < 0 || getppid() != parent)
+            _exit(127);
+        if (dup2(pfd[1], STDERR_FILENO) < 0)
+            _exit(127);
+        close(pfd[0]);
+        close(pfd[1]);
+        execl(path, "supervisor", "--backend=fake", (char *)NULL);
+        _exit(127);
+    }
+    assert(close(pfd[1]) == 0);
+    *err = fdopen(pfd[0], "r");
+    assert(*err != NULL);
+    return sup;
+}
 
 /* Start the supervisor in tmpdir and wait until the system is up. Its stderr,
  * shared with its children, is returned in *err and the children's pids, in
  * table order, in pids. */
 static pid_t start_system(FILE **err, long pids[CHILDREN])
 {
-    int pfd[2];
-    assert(pipe(pfd) == 0);
-    pid_t sup = fork();
-    assert(sup >= 0);
-    if (sup == 0) {
-        if (dup2(pfd[1], STDERR_FILENO) < 0)
-            _exit(127);
-        close(pfd[0]);
-        close(pfd[1]);
-        execl(prog, "supervisor", "--backend=fake", (char *)NULL);
-        _exit(127);
-    }
-    assert(close(pfd[1]) == 0);
-    *err = fdopen(pfd[0], "r");
-    assert(*err != NULL);
+    pid_t sup = spawn_supervisor(prog, err);
 
     /* Both sensors log START only after connecting to the hub. */
     char line[1024];
@@ -111,12 +152,13 @@ static pid_t start_system(FILE **err, long pids[CHILDREN])
 
 /* SIGTERM the supervisor and read its output to EOF (all processes gone).
  * Returns the number of CHILD_EXITED lines; each must say code=0, and the
- * hub's must come last. */
+ * hub's, if any, must come last. */
 static int stop_system(pid_t sup, FILE *err)
 {
     assert(kill(sup, SIGTERM) == 0);
     char line[1024];
     int exited = 0, stopped = 0;
+    bool hub_exited = false;
     while (fgets(line, sizeof line, err) != NULL) {
         fputs(line, stderr);
         const char *ev = strstr(line, "] CHILD_EXITED ");
@@ -126,14 +168,16 @@ static int stop_system(pid_t sup, FILE *err)
             int code;
             assert(sscanf(ev, "] CHILD_EXITED name=%31s pid=%ld code=%d", name, &pid, &code) == 3);
             assert(code == 0);
+            assert(!hub_exited); /* hub last */
+            hub_exited = strcmp(name, "hub") == 0;
             exited++;
-            assert((strcmp(name, "hub") == 0) == (exited == CHILDREN)); /* hub last */
         }
         if (strstr(line, " supervisor[") != NULL && strstr(line, "] STOP") != NULL)
             stopped++;
     }
     assert(fclose(err) == 0);
     assert(stopped == 1);
+    assert(exited == 0 || hub_exited);
 
     int status;
     assert(waitpid(sup, &status, 0) == sup);
@@ -180,11 +224,123 @@ static void test_kill9_each_child(void)
         /* Logged only after waitpid, so it must be gone, not a zombie. */
         assert(kill((pid_t)pids[i], 0) < 0 && errno == ESRCH);
         assert(waitpid(sup, NULL, WNOHANG) == 0); /* supervisor still running */
+
+        /* Restarted after the first backoff step, as a new child. */
+        assert(snprintf(want, sizeof want, "] CHILD_RESTART name=%s attempt=1 delay_ms=1000\n",
+                        names[i]) < (int)sizeof want);
+        read_until(err, want, line, sizeof line);
+        assert(snprintf(want, sizeof want, "] CHILD_STARTED name=%s pid=", names[i])
+               < (int)sizeof want);
+        read_until(err, want, line, sizeof line);
+        long pid;
+        assert(sscanf(strstr(line, want) + strlen(want), "%ld", &pid) == 1);
+        assert(pid != pids[i]);
+        assert(parent_of(pid) == (long)sup);
+
+        /* Up again (a sensor logs START once connected) before the next kill;
+         * a sensor whose first connect fails exits and would be restarted. */
+        assert(snprintf(want, sizeof want, " %s[%ld] START ", names[i], pid) < (int)sizeof want);
+        read_until(err, want, line, sizeof line);
     }
 
-    /* Nothing left to stop or reap. */
-    assert(stop_system(sup, err) == 0);
-    assert(unlink("hub.sock") == 0); /* the killed hub could not remove it */
+    /* Every restarted child stops cleanly; the restarted hub removes its socket. */
+    assert(stop_system(sup, err) == CHILDREN);
+    assert(access("hub.sock", F_OK) != 0);
+}
+
+/* Copy the supervisor into dir/supervisor, so that it looks for its children
+ * in dir. */
+static void copy_supervisor(const char *dir)
+{
+    char path[512];
+    assert(snprintf(path, sizeof path, "%s/supervisor", dir) < (int)sizeof path);
+    FILE *in = fopen(prog, "rb");
+    assert(in != NULL);
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0755);
+    assert(fd >= 0);
+    FILE *out = fdopen(fd, "wb");
+    assert(out != NULL);
+    char buf[8192];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, in)) > 0)
+        assert(fwrite(buf, 1, n, out) == n);
+    assert(ferror(in) == 0);
+    assert(fclose(in) == 0 && fclose(out) == 0);
+}
+
+#define CRASH_RESTARTS 3
+
+static void test_crash_loop_backoff(void)
+{
+    /* bin/: a copied supervisor, the real hub and soil_proc, and a light_proc
+     * that kills itself with SIGSEGV on every start. */
+    assert(mkdir("bin", 0755) == 0);
+    copy_supervisor("bin");
+    char target[600];
+    assert(snprintf(target, sizeof target, "%s/hub", bindir) < (int)sizeof target);
+    assert(symlink(target, "bin/hub") == 0);
+    assert(snprintf(target, sizeof target, "%s/soil_proc", bindir) < (int)sizeof target);
+    assert(symlink(target, "bin/soil_proc") == 0);
+    FILE *script = fopen("bin/light_proc", "w");
+    assert(script != NULL);
+    assert(fputs("#!/bin/sh\nkill -SEGV $$\n", script) >= 0);
+    assert(fclose(script) == 0);
+    assert(chmod("bin/light_proc", 0755) == 0);
+
+    char abs[512];
+    assert(realpath("bin/supervisor", abs) != NULL);
+    FILE *err;
+    pid_t sup = spawn_supervisor(abs, &err);
+
+    /* Initial start plus CRASH_RESTARTS restarts; stop once the next restart
+     * is scheduled, so light_proc is not running when we stop. */
+    long long started[CRASH_RESTARTS + 1];
+    long delays[CRASH_RESTARTS + 1];
+    int starts = 0, restarts = 0;
+    char line[1024];
+    while (restarts < CRASH_RESTARTS + 1) {
+        assert(fgets(line, sizeof line, err) != NULL); /* supervisor must not exit */
+        long long now = mono_ms();
+        fputs(line, stderr);
+        if (strstr(line, "] CHILD_STARTED name=light_proc ") != NULL) {
+            assert(starts == restarts); /* each start follows its scheduling */
+            started[starts++] = now;
+        }
+        const char *ev = strstr(line, "] CHILD_RESTART ");
+        if (ev != NULL) {
+            char name[32];
+            unsigned attempt;
+            long delay;
+            assert(sscanf(ev, "] CHILD_RESTART name=%31s attempt=%u delay_ms=%ld",
+                          name, &attempt, &delay) == 3);
+            assert(strcmp(name, "light_proc") == 0); /* nothing else restarts */
+            assert(attempt == (unsigned)restarts + 1);
+            assert(delay == 1000L << restarts);
+            assert(strstr(line, " WARN supervisor[") != NULL);
+            delays[restarts++] = delay;
+        }
+    }
+    assert(starts == CRASH_RESTARTS + 1);
+
+    /* Each restart waited at least its delay, and the intervals grow. */
+    for (int k = 1; k <= CRASH_RESTARTS; k++) {
+        long long gap = started[k] - started[k - 1];
+        fprintf(stderr, "test_supervisor: light_proc restart %d after %lld ms (delay %ld)\n",
+                k, gap, delays[k - 1]);
+        assert(gap >= delays[k - 1]);
+        assert(gap < delays[k - 1] + 1000);
+        if (k > 1)
+            assert(gap > started[k - 1] - started[k - 2]);
+    }
+
+    /* Only the hub and soil_proc are left to stop. */
+    assert(stop_system(sup, err) == 2);
+    assert(access("hub.sock", F_OK) != 0);
+
+    const char *const files[] = { "bin/supervisor", "bin/hub", "bin/soil_proc", "bin/light_proc" };
+    for (size_t i = 0; i < sizeof files / sizeof files[0]; i++)
+        assert(unlink(files[i]) == 0);
+    assert(rmdir("bin") == 0);
 }
 
 int main(int argc, char **argv)
@@ -200,6 +356,8 @@ int main(int argc, char **argv)
     assert(abs != NULL);
     n = snprintf(prog, sizeof prog, "%s", abs);
     assert(n > 0 && (size_t)n < sizeof prog);
+    n = snprintf(bindir, sizeof bindir, "%.*s", (int)(strrchr(abs, '/') - abs), abs);
+    assert(n > 0 && (size_t)n < sizeof bindir);
     free(abs);
 
     assert(mkdtemp(tmpdir) != NULL);
@@ -209,6 +367,7 @@ int main(int argc, char **argv)
 
     test_clean_shutdown();
     test_kill9_each_child();
+    test_crash_loop_backoff();
 
     remove_csvs();
     for (int i = 2; i >= 0; i--)
