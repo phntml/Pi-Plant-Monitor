@@ -50,3 +50,27 @@ It shows how long the supervisor and the hub have been up and which backend is r
 - its process: the supervisor's last `CHILD_STARTED`/`CHILD_EXITED`/`CHILD_RESTART` line for it.
 
 Each diagnosis comes from its last `DIAG_ON`/`DIAG_OFF`/`DIAG_UNKNOWN` line since the hub started. For an offline sensor, the diagnoses that depend on it are listed. By default it reads `docs/evidence/readings/` and `plant.log` in the repo, wherever it is run from. Options: `--csv-dir=DIR` or `--csv=FILE`, `--log=FILE`, `--now=ISO`. Tests: `make uitest`.
+
+## Soak metrics
+
+`tools/soak_metrics.py` records the soak's evaluation metrics while the system runs: per sensor, sample jitter and dropped readings; per process (hub, light_proc, soil_proc, supervisor), CPU usage. It is read-only toward the system (it runs at nice 19, only reads the daily CSVs and `/proc`, and never signals a daemon), so it can run beside the 48h soak. Start the system from the repo root as above, then in a second terminal:
+
+```
+tools/soak_metrics.py
+```
+
+It loops, one cycle every 10 minutes (`--interval=S`), appending one row per cycle to `soak/metrics.csv` (`--out=FILE`; it may not be inside the readings directory). Stop it with Ctrl-C or `kill`; it finishes the current cycle first. To keep it running after logging out, use `mkdir -p soak && nohup tools/soak_metrics.py 2>>soak/metrics.log &`. For a single snapshot instead of the loop:
+
+```
+tools/soak_metrics.py --once
+```
+
+Each row covers the readings since the previous row's `window_end` (or the last `--interval` for the first row), up to 30s ago (`--lag=S`, longer than the hub's 15s CSV flush), so every sample is counted exactly once, across loop restarts and `--once` runs. The columns are:
+
+- `run_time, mode, window_start, window_end`: when it ran, `loop` or `once`, and the window covered.
+- `<sensor>_samples`: readings in the window.
+- `<sensor>_dropped`: scheduled readings with none (seq gaps, skipped overrun ticks, restart downtime); `<sensor>_seq_gaps` and `<sensor>_restarts` break this down.
+- `<sensor>_jitter_mean_ms`, `_p99_ms`, `_max_ms`: how far each reading's interval is from a whole number of periods (target < 50 ms).
+- `<proc>_pid`, `<proc>_cpu_pct`, `<proc>_cpu_basis`: CPU as % of one core (target < 5%), since the previous cycle (`interval`) or, on the first cycle, `--once` or after a restart, over the process's life (`lifetime`). Empty if the process is not running.
+
+Jitter and drops assume the default periods (light 1000 ms, soil 10000 ms); if a sensor runs with `--period-ms`, pass it as `--period=light=MS`. Other options: `--csv-dir=DIR`. It exits 1 if the readings directory or a process is missing (the row is still written), 2 on a usage error. Tests: `make tooltest` (the fake-backend test needs `make` first).

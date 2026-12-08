@@ -53,7 +53,7 @@ FAULT_BINS := $(filter $(BIN)/tests/fault_%,$(TEST_BINS))
 
 .SECONDARY: $(TEST_OBJS)
 
-.PHONY: all sensors hub supervisor test faulttest asan memcheck uitest clean
+.PHONY: all sensors hub supervisor test faulttest asan memcheck uitest tooltest clean
 
 all: $(PROGS)
 
@@ -149,6 +149,11 @@ memcheck: $(TEST_BINS)
 # Python tests for the terminal interface (ui/); not part of `make test`.
 uitest:
 	python3 -m unittest discover -s ui/tests
+
+# Python tests for tools/ (the fake-backend test needs `make` first);
+# not part of `make test`.
+tooltest:
+	python3 -m unittest discover -s tools/tests
 
 clean:
 	rm -rf $(BUILD) build-asan
