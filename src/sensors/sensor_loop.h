@@ -46,10 +46,15 @@
  * one whose sensor is unplugged or whose hub is gone. A failed send is
  * logged once (SYSCALL_FAIL op=heartbeat) and never ends the loop.
  *
- * Sensor faults: the first failed read after good ones (or at start) logs
- * SENSOR_FAULT once; the first good read after that logs SENSOR_OK with the
- * outage length and failed-read count. Each failed read is still logged as
- * SENSOR_ERROR and sent with MSG_FLAG_SENSOR_ERROR.
+ * Sensor faults: a read fails when the backend reports a failure (bus error,
+ * timeout, a raw value the hardware cannot produce) or returns a value that is
+ * not finite or outside the sensor's physical range (light 0..BH1750 full
+ * scale lux, soil 0..100 %; err=ERANGE). The first failed read after good ones
+ * (or at start) logs SENSOR_FAULT once; the first good read after that logs
+ * SENSOR_OK with the outage length and failed-read count. Nothing else is
+ * logged per failed read, so an unplugged sensor costs two log lines per
+ * outage, but every failed read is still sent, value 0 and
+ * MSG_FLAG_SENSOR_ERROR set, so the outage shows as ERROR rows.
  *
  * Stopping: the loop returns once *stop is nonzero. A signal handler that
  * sets it interrupts the sleep; one that arrives just before the sleep

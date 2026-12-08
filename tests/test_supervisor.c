@@ -819,7 +819,12 @@ static void test_unplugged_sensor_no_restart(void)
     assert(realpath("bin/supervisor", abs) != NULL);
     FILE *err;
     long pids[CHILDREN];
+    /* An unplugged sensor logs only SENSOR_FAULT, not one line per read, so
+     * the supervisor's 1 s status line is what keeps the timed loop below
+     * waking up (its blocking fgets would otherwise wait forever). */
+    sup_extra_arg = "--status-ms=1000";
     pid_t sup = start_system_at(abs, &err, pids);
+    sup_extra_arg = NULL;
     long lpid = pids[1];
 
     /* Unplug for longer than a hang would take to be acted on. */
@@ -829,7 +834,7 @@ static void test_unplugged_sensor_no_restart(void)
     int faults = 0;
     char line[1024];
     while (mono_ms() - t0 < UNPLUG_MS) {
-        assert(fgets(line, sizeof line, err) != NULL); /* light_proc logs every second */
+        assert(fgets(line, sizeof line, err) != NULL); /* supervisor logs every second */
         fputs(line, stderr);
         check_unplug_line(line, lpid, &faults);
     }

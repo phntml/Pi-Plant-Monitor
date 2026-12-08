@@ -2,9 +2,12 @@
 #undef NDEBUG
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <math.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -13,6 +16,7 @@
 #include <unistd.h>
 
 #include "backend.h"
+#include "log.h"
 #include "msg.h"
 #include "sensor_loop.h"
 #include "sock.h"
@@ -69,6 +73,9 @@ static int     stall_on_read; /* this read (0-based) also stalls ... */
 static int64_t stall_ns;      /* ... for this long */
 static int     reads_done;
 static int     fail_reads;    /* every read fails with EIO */
+/* Per-read script: read i (0-based) returns script[i]; later reads are OK. */
+static const struct backend_reading *script;
+static int     script_len;
 
 static int test_init(void **state, enum sensor_kind kind)
 {
@@ -86,6 +93,8 @@ static struct backend_reading test_read(void *state)
     if (reads_done == stall_on_read && stall_ns > 0)
         sleep_ns(stall_ns);
     reads_done++;
+    if (script != NULL && reads_done <= script_len)
+        return script[reads_done - 1];
     if (fail_reads)
         return (struct backend_reading){ .status = BACKEND_FAIL, .err = EIO };
     return (struct backend_reading){ .status = BACKEND_OK, .value = (double)reads_done };
@@ -106,6 +115,7 @@ static const struct backend_ops test_ops = {
 
 static volatile sig_atomic_t child_stop;
 static int sup_pair[2] = { -1, -1 }; /* supervisor heartbeat socketpair, if any */
+static const char *child_log; /* child logs here instead of stderr, if set */
 
 static void on_alarm(int sig)
 {
@@ -145,6 +155,8 @@ static void run_loop(struct run *out, const struct sensor_loop_cfg *cfg_in,
             b.state = state;
         }
 
+        if (child_log != NULL && log_open(child_log, "loop") < 0)
+            _exit(CHILD_ERROR);
         struct sensor_loop_cfg cfg = *cfg_in;
         cfg.stop = &child_stop;
         if (stop_after_ns > 0) {
@@ -174,6 +186,8 @@ static void run_loop(struct run *out, const struct sensor_loop_cfg *cfg_in,
         for (int i = 0; i < 2; i++)
             if (sup_pair[i] >= 0 && close(sup_pair[i]) < 0)
                 code = CHILD_ERROR;
+        if (child_log != NULL && log_close() < 0)
+            code = CHILD_ERROR;
         _exit(code);
     }
     out->pid = pid;
@@ -225,6 +239,8 @@ static void reset_test_backend(void)
     stall_on_read = -1;
     stall_ns = 0;
     fail_reads = 0;
+    script = NULL;
+    script_len = 0;
 }
 
 /* ---- tests ------------------------------------------------------------- */
@@ -442,6 +458,91 @@ static void test_supervisor_beats(void)
     reset_test_backend();
 }
 
+/* Count non-overlapping occurrences of needle in hay. */
+static int count_of(const char *hay, const char *needle)
+{
+    int n = 0;
+    for (const char *p = hay; (p = strstr(p, needle)) != NULL; p += strlen(needle))
+        n++;
+    return n;
+}
+
+/*
+ * 9. Sensor faults: an outage of failed reads (bus errors, and values that
+ * cannot be real: NaN, inf, negative, past full scale) logs SENSOR_FAULT once
+ * and SENSOR_OK once with the failed count, never one line per read; every
+ * failed reading is sent flagged MSG_FLAG_SENSOR_ERROR with value 0, and good
+ * readings either side carry no error flag.
+ */
+static void test_sensor_faults(void)
+{
+    static const struct backend_reading steps[] = {
+        { .status = BACKEND_OK, .value = 10.0 },          /* good */
+        { .status = BACKEND_FAIL, .err = EIO },           /* unplugged */
+        { .status = BACKEND_FAIL, .err = ETIMEDOUT },     /* timed out */
+        { .status = BACKEND_OK, .value = NAN },           /* impossible */
+        { .status = BACKEND_OK, .value = INFINITY },
+        { .status = BACKEND_OK, .value = -1.0 },
+        { .status = BACKEND_OK, .value = 1e9 },           /* past BH1750 full scale */
+        { .status = BACKEND_OK, .value = 20.0 },          /* replugged */
+        { .status = BACKEND_OK, .value = 0.0 },           /* dark is valid */
+        { .status = BACKEND_FAIL, .err = ERANGE },        /* second outage */
+        { .status = BACKEND_OK, .value = 30.0 },
+    };
+    static const int bad[] = { 0, 1, 1, 1, 1, 1, 1, 0, 0, 1, 0 };
+    enum { N = sizeof steps / sizeof steps[0] };
+
+    char log_path[] = "/tmp/test_sensor_loop-log-XXXXXX";
+    int lfd = mkstemp(log_path);
+    assert(lfd >= 0);
+    assert(close(lfd) == 0);
+
+    reset_test_backend();
+    script = steps;
+    script_len = N;
+    child_log = log_path;
+    const struct sensor_loop_cfg cfg = {
+        .kind = SENSOR_LIGHT, .period_ns = 5 * MS, .heartbeat_ns = 1000 * MS, .count = N,
+    };
+    run_loop(&run, &cfg, &test_ops, 0, 0);
+    child_log = NULL;
+    reset_test_backend();
+    assert(run.exit_code == CHILD_OK);
+    assert(run.stats.readings == N);
+
+    const struct msg_reading *rs[MAX_MSGS];
+    int n = readings(&run, rs, MAX_MSGS);
+    assert(n == N);
+    for (int i = 0; i < n; i++) {
+        int flagged = (rs[i]->flags & MSG_FLAG_SENSOR_ERROR) != 0;
+        assert(flagged == bad[i]);
+        if (flagged)
+            assert(rs[i]->value == 0.0);
+        else
+            assert(rs[i]->value == steps[i].value);
+    }
+
+    static char log[8192];
+    int fd = open(log_path, O_RDONLY | O_CLOEXEC);
+    assert(fd >= 0);
+    ssize_t len = read(fd, log, sizeof log - 1);
+    assert(len >= 0 && len < (ssize_t)sizeof log - 1);
+    log[len] = '\0';
+    assert(close(fd) == 0);
+    assert(unlink(log_path) == 0);
+
+    /* Two outages: one FAULT and one OK each, and no per-read lines. */
+    assert(count_of(log, " SENSOR_FAULT ") == 2);
+    assert(count_of(log, " SENSOR_OK ") == 2);
+    assert(count_of(log, " SENSOR_ERROR ") == 0);
+    assert(count_of(log, "\n") == 4);
+    assert(strstr(log, " SENSOR_FAULT sensor=light err=Input/output error seq=1\n") != NULL);
+    assert(strstr(log, " failed=6 seq=7\n") != NULL);
+    assert(strstr(log, " SENSOR_FAULT sensor=light err=Numerical result out of range seq=9\n")
+           != NULL);
+    assert(strstr(log, " failed=1 seq=10\n") != NULL);
+}
+
 /* 7. Invalid configuration is rejected before anything is sent. */
 static void test_bad_cfg(void)
 {
@@ -470,6 +571,7 @@ int main(void)
     test_stop();
     test_disconnect();
     test_supervisor_beats();
+    test_sensor_faults();
     printf("test_sensor_loop: all asserts passed\n");
     return 0;
 }

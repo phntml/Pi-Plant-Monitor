@@ -3,11 +3,13 @@
 #include "sensor_loop.h"
 
 #include <errno.h>
+#include <math.h>
 #include <stdbool.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
 
+#include "calibration.h"
 #include "log.h"
 #include "msg.h"
 #include "sock.h"
@@ -100,11 +102,27 @@ struct fault {
     uint32_t failed; /* failed reads this outage */
 };
 
+/* BH1750 full scale: the largest lux a 16-bit raw reading can convert to. */
+#define LIGHT_LUX_MAX (65535.0 / LIGHT_COUNTS_PER_LUX)
+
+/*
+ * Whether v is physically possible for this sensor: finite and inside the
+ * sensor's range. Anything else is a hardware fault, never a reading.
+ */
+static bool plausible(enum sensor_kind kind, double v)
+{
+    if (!isfinite(v) || v < 0.0)
+        return false;
+    return kind == SENSOR_LIGHT ? v <= LIGHT_LUX_MAX : v <= 100.0;
+}
+
 /* Sample the backend into m, stamping it with the next seq. */
 static int take_reading(const struct sensor_loop_cfg *cfg, struct backend *b,
                         struct sensor_loop_stats *st, struct fault *ft, struct msg *m)
 {
     struct backend_reading r = backend_read(b);
+    if (r.status == BACKEND_OK && !plausible(cfg->kind, r.value))
+        r = (struct backend_reading){ .status = BACKEND_FAIL, .err = ERANGE };
 
     memset(m, 0, sizeof *m);
     m->type = MSG_READING;
@@ -129,8 +147,7 @@ static int take_reading(const struct sensor_loop_cfg *cfg, struct backend *b,
                      st->readings);
         }
     } else {
-        m->u.reading.flags |= MSG_FLAG_SENSOR_ERROR;
-        log_warn(EV_SENSOR_ERROR, "op=read seq=%u err=%s", st->readings, strerror(r.err));
+        m->u.reading.flags |= MSG_FLAG_SENSOR_ERROR; /* value stays 0 */
         if (!ft->on) {
             ft->on = true;
             ft->since = m->u.reading.mono_ns;

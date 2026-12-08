@@ -26,10 +26,14 @@
  *          node and sets mode, word size and clock; a missing node fails init.
  *          Each read is one 3-byte transfer, converted to moisture % with the
  *          calibration in calibration.h. A failed transfer is reported as a
- *          failed reading with its errno, never as a value.
+ *          failed reading with its errno, never as a value. SPI has no ACK, so
+ *          a pulled ADC or probe can't fail the transfer: a set null bit or a
+ *          raw value outside SOIL_RAW_MIN_VALID..MAX_VALID fails with ERANGE.
  */
 
 _Static_assert(SOIL_RAW_DRY > SOIL_RAW_WET, "soil calibration: DRY must read above WET");
+_Static_assert(SOIL_RAW_MIN_VALID > 0 && SOIL_RAW_MAX_VALID < 1023,
+               "soil validity window must exclude the ADC rails (unplugged)");
 
 struct real_state {
     enum sensor_kind kind;
@@ -50,6 +54,11 @@ double soil_raw_to_percent(uint16_t raw)
     if (pct > 100.0)
         return 100.0;
     return pct;
+}
+
+int soil_raw_valid(uint16_t raw)
+{
+    return raw >= SOIL_RAW_MIN_VALID && raw <= SOIL_RAW_MAX_VALID;
 }
 
 /* Write one command byte. 0 or -errno; a short write is -EIO. */
@@ -192,6 +201,8 @@ static struct backend_reading soil_read(struct real_state *s)
         return (struct backend_reading){ .status = BACKEND_FAIL, .err = EIO };
 
     uint16_t raw = (uint16_t)(((rx[1] & 0x03) << 8) | rx[2]);
+    if ((rx[1] & MCP3008_NULL_BIT) != 0 || !soil_raw_valid(raw))
+        return (struct backend_reading){ .status = BACKEND_FAIL, .err = ERANGE };
     return (struct backend_reading){ .status = BACKEND_OK, .value = soil_raw_to_percent(raw) };
 }
 

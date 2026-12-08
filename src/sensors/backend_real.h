@@ -41,4 +41,11 @@ double bh1750_raw_to_lux(uint16_t raw);
  * Pure; no hardware access. */
 double soil_raw_to_percent(uint16_t raw);
 
+/* Nonzero if raw is in SOIL_RAW_MIN_VALID..SOIL_RAW_MAX_VALID (calibration.h),
+ * i.e. a value a connected probe can produce. Pure; no hardware access. */
+int soil_raw_valid(uint16_t raw);
+
+/* MCP3008 null bit: rx[1] bit 2, always driven low by a responding chip. */
+#define MCP3008_NULL_BIT       0x04
+
 #endif /* BACKEND_REAL_H */

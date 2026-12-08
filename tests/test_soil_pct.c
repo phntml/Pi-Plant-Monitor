@@ -46,6 +46,27 @@ int main(void)
     check_pct(414, 100.0);                  /* wet noise */
     check_pct(0, 100.0);                    /* ADC zero */
 
+    /* Validity window: what a connected probe can read. Outside it (rails,
+     * floating input) is a sensor fault, not a clamped percentage. */
+    if (SOIL_RAW_MIN_VALID != 315 || SOIL_RAW_MAX_VALID != 976) {
+        printf("FAIL SOIL_RAW_MIN_VALID=%d SOIL_RAW_MAX_VALID=%d want 315, 976\n",
+               SOIL_RAW_MIN_VALID, SOIL_RAW_MAX_VALID);
+        failures++;
+    }
+    static const struct { uint16_t raw; int valid; } v[] = {
+        { 0, 0 }, { 1023, 0 },        /* ADC rails: unplugged */
+        { 314, 0 }, { 315, 1 },       /* low bound */
+        { 976, 1 }, { 977, 0 },       /* high bound */
+        { 415, 1 }, { 876, 1 },       /* WET, DRY */
+        { 414, 1 }, { 877, 1 },       /* measured noise */
+    };
+    for (size_t i = 0; i < sizeof v / sizeof v[0]; i++) {
+        if (!soil_raw_valid(v[i].raw) != !v[i].valid) {
+            printf("FAIL soil_raw_valid(%u) want %d\n", v[i].raw, v[i].valid);
+            failures++;
+        }
+    }
+
     if (failures != 0) {
         printf("test_soil_pct: %d failure(s)\n", failures);
         return EXIT_FAILURE;
