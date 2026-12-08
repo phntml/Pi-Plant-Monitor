@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "backend.h"
+#include "backend_real.h"
 
 static void test_find(void)
 {
@@ -106,9 +107,21 @@ static void test_bad_name(void)
     assert(backend_init(&b, "fake", (enum sensor_kind)3) == -EINVAL);
     assert(b.ops == NULL);
 
-    /* The real backend is not implemented yet: it must fail, never invent values. */
-    assert(backend_init(&b, "real", SENSOR_LIGHT) == -ENOSYS);
+    /* Real soil is not implemented yet: it must fail, never invent values. */
+    assert(backend_init(&b, "real", SENSOR_SOIL) == -ENOSYS);
     assert(b.ops == NULL);
+
+    /* Real light needs the I2C bus: without it init fails with the open()
+     * error; with it (on the Pi) init opens the bus and close releases it. */
+    if (access(BH1750_I2C_BUS, F_OK) != 0) {
+        assert(backend_init(&b, "real", SENSOR_LIGHT) == -ENOENT);
+        assert(b.ops == NULL);
+    } else {
+        assert(backend_init(&b, "real", SENSOR_LIGHT) == 0);
+        assert(b.ops == backend_find("real"));
+        assert(backend_close(&b) == 0);
+        assert(b.ops == NULL);
+    }
 }
 
 /* --unplug-file: reads fail with EIO while the file exists, and the synthetic
@@ -217,10 +230,15 @@ static void test_sensor_args(const char *argv0, const char *proc)
     assert(strstr(err, "invalid --heartbeat-ms value '0'") != NULL);
     assert(run_sensor(sensor, "--heartbeat-ms=", err, sizeof err) == 2);
 
-    /* Default backend is real, which is not implemented: runtime failure,
-     * logged, and no readings sent. */
+    /* Default backend is real. Soil is not implemented and light needs the
+     * I2C bus, so without it init fails; with it (light on the Pi) init works
+     * and connect fails. Either way: runtime failure, logged, nothing sent. */
     assert(run_sensor(sensor, "--socket=/nonexistent/hub.sock", err, sizeof err) == 1);
-    assert(strstr(err, "SENSOR_ERROR op=init backend=real") != NULL);
+    if (strcmp(proc, "soil_proc") == 0 || access(BH1750_I2C_BUS, F_OK) != 0)
+        assert(strstr(err, "SENSOR_ERROR op=init backend=real") != NULL);
+    else
+        assert(strstr(err, "op=connect") != NULL);
+    assert(strstr(err, "] START") == NULL);
 
     /* Fake backend with no hub listening: init works, connect fails. A full
      * fake run against a hub is covered by test_pipeline. */
