@@ -53,7 +53,7 @@ FAULT_BINS := $(filter $(BIN)/tests/fault_%,$(TEST_BINS))
 
 .SECONDARY: $(TEST_OBJS)
 
-.PHONY: all sensors hub supervisor test faulttest asan memcheck clean
+.PHONY: all sensors hub supervisor test faulttest asan memcheck uitest clean
 
 all: $(PROGS)
 
@@ -145,6 +145,10 @@ memcheck: $(TEST_BINS)
 		else echo "FAIL $$t"; fail=1; fi; \
 	done; \
 	exit $$fail
+
+# Python tests for the terminal interface (ui/); not part of `make test`.
+uitest:
+	python3 -m unittest discover -s ui/tests
 
 clean:
 	rm -rf $(BUILD) build-asan

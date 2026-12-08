@@ -27,3 +27,26 @@ ps -o pid,ppid,args -p $(pgrep -x supervisor) --ppid $(pgrep -x supervisor)
 ```
 
 Stop everything with Ctrl-C, or `kill $(pgrep -x supervisor)`.
+
+## Status CLI
+
+`ui/plant.py` is the terminal interface, meant to be run on the Pi while the system runs on the real sensors. It only reads what the daemons wrote: the daily CSVs and the log. The daemons log to stderr, so start the system from the repo root with its log saved to a file:
+
+```
+./build/bin/supervisor 2>>plant.log
+```
+
+Then, from any directory:
+
+```
+ui/plant.py status
+```
+
+It shows how long the supervisor and the hub have been up and which backend is running, with a warning if the readings are not from real hardware (`--backend=fake` or `SYNTHETIC` rows). For each sensor it shows:
+
+- the latest CSV reading (value, age, seq, flags). An `ERROR` reading has no real value, so it shows `read failed` and the last good reading. Rows reach the CSV in batches, so the age includes the flush delay (up to 15s).
+- its state: the last `SENSOR_STALE`/`SENSOR_RECOVERED` line since the hub started (`unknown` if none).
+- its hardware: the sensor process's last `START`, `SENSOR_FAULT`, `SENSOR_OK` or failed init (for example `INIT FAILED err=No such file or directory` when `/dev/i2c-1` or `/dev/spidev0.0` is missing).
+- its process: the supervisor's last `CHILD_STARTED`/`CHILD_EXITED`/`CHILD_RESTART` line for it.
+
+Each diagnosis comes from its last `DIAG_ON`/`DIAG_OFF`/`DIAG_UNKNOWN` line since the hub started. For an offline sensor, the diagnoses that depend on it are listed. By default it reads `docs/evidence/readings/` and `plant.log` in the repo, wherever it is run from. Options: `--csv-dir=DIR` or `--csv=FILE`, `--log=FILE`, `--now=ISO`. Tests: `make uitest`.
