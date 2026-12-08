@@ -101,13 +101,30 @@ test: $(TEST_BINS) $(PROGS)
 	done; \
 	exit $$fail
 
+# Each fault test's stdout (its summary) and stderr (its log) go to
+# $(BUILD)/faulttest/; a failure shows its first error and the log's tail.
+FAULT_LOGS := $(BUILD)/faulttest
+FAULT_TAIL := 40
+
 faulttest: $(FAULT_BINS) $(PROGS)
-	@fail=0; \
+	@mkdir -p $(FAULT_LOGS); pass=0; fail=0; \
 	for t in $(FAULT_BINS); do \
-		if ./$$t; then echo "PASS $$t"; \
-		else echo "FAIL $$t"; fail=1; fi; \
+		n=$${t##*/}; out=$(FAULT_LOGS)/$$n.out; log=$(FAULT_LOGS)/$$n.log; \
+		if ./$$t >$$out 2>$$log; then \
+			echo "PASS $$n"; sed 's/^/    /' $$out; pass=$$((pass + 1)); \
+		else \
+			rc=$$?; fail=$$((fail + 1)); \
+			if [ $$rc -gt 128 ]; then why="killed by SIG$$(kill -l $$((rc - 128)))"; \
+			else why="exit $$rc"; fi; \
+			echo "FAIL $$n ($$why)"; sed 's/^/    /' $$out; \
+			err=$$(grep -E "Assertion .* failed|^$$n: " $$log | tail -n 1); \
+			[ -n "$$err" ] && echo "    error: $$err"; \
+			echo "    --- last $(FAULT_TAIL) lines of $$log ---"; \
+			tail -n $(FAULT_TAIL) $$log | sed 's/^/    | /'; \
+		fi; \
 	done; \
-	exit $$fail
+	echo "faulttest: $$pass passed, $$fail failed"; \
+	test $$fail -eq 0
 
 asan:
 	rm -rf build-asan
