@@ -4,8 +4,9 @@ ARFLAGS := rcs
 
 CFLAGS   := -std=c17 -Wall -Wextra -Werror -Wvla -pthread
 LDFLAGS  += -pthread
+LDLIBS   += -lm
 DEPFLAGS := -MMD -MP
-CPPFLAGS := -Isrc/common -Isrc/sensors -Isrc/store
+CPPFLAGS := -Isrc/common -Isrc/sensors -Isrc/store -Isrc/analysis
 
 SANFLAGS ?=
 CFLAGS   += $(SANFLAGS)
@@ -24,6 +25,7 @@ COMMON_SRCS     := $(wildcard src/common/*.c)
 SENSOR_MAINS    := src/sensors/light_proc.c src/sensors/soil_proc.c
 SENSOR_SRCS     := $(filter-out $(SENSOR_MAINS),$(wildcard src/sensors/*.c))
 STORE_SRCS      := $(wildcard src/store/*.c)
+ANALYSIS_SRCS   := $(wildcard src/analysis/*.c)
 HUB_SRCS        := src/hub/hub.c
 SUPERVISOR_SRCS := src/supervisor/supervisor.c
 
@@ -32,12 +34,14 @@ objs = $(patsubst src/%.c,$(OBJ)/%.o,$(1))
 COMMON_OBJS     := $(call objs,$(COMMON_SRCS))
 SENSOR_OBJS     := $(call objs,$(SENSOR_SRCS))
 STORE_OBJS      := $(call objs,$(STORE_SRCS))
+ANALYSIS_OBJS   := $(call objs,$(ANALYSIS_SRCS))
 HUB_OBJS        := $(call objs,$(HUB_SRCS))
 SUPERVISOR_OBJS := $(call objs,$(SUPERVISOR_SRCS))
 
 LIBCOMMON := $(LIB)/libcommon.a
 LIBSENSOR := $(LIB)/libsensor.a
 LIBSTORE  := $(LIB)/libstore.a
+LIBANALYSIS := $(LIB)/libanalysis.a
 PROGS     := $(BIN)/light_proc $(BIN)/soil_proc $(BIN)/hub $(BIN)/supervisor
 
 TEST_SRCS := $(wildcard tests/*.c)
@@ -73,11 +77,15 @@ $(LIBSTORE): $(STORE_OBJS)
 	@mkdir -p $(@D)
 	$(AR) $(ARFLAGS) $@ $^
 
+$(LIBANALYSIS): $(ANALYSIS_OBJS)
+	@mkdir -p $(@D)
+	$(AR) $(ARFLAGS) $@ $^
+
 $(BIN)/light_proc: $(OBJ)/sensors/light_proc.o $(LIBSENSOR) $(LIBCOMMON)
 $(BIN)/soil_proc: $(OBJ)/sensors/soil_proc.o $(LIBSENSOR) $(LIBCOMMON)
 $(BIN)/light_proc $(BIN)/soil_proc: PROG_LIBS := -lsensor
-$(BIN)/hub: $(HUB_OBJS) $(LIBSTORE) $(LIBCOMMON)
-$(BIN)/hub: PROG_LIBS := -lstore
+$(BIN)/hub: $(HUB_OBJS) $(LIBANALYSIS) $(LIBSTORE) $(LIBCOMMON)
+$(BIN)/hub: PROG_LIBS := -lanalysis -lstore
 $(BIN)/supervisor: $(SUPERVISOR_OBJS) $(LIBCOMMON)
 
 $(PROGS):
@@ -88,9 +96,9 @@ $(OBJ)/tests/%.o: tests/%.c
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
-$(BIN)/tests/%: $(OBJ)/tests/%.o $(LIBSENSOR) $(LIBSTORE) $(LIBCOMMON)
+$(BIN)/tests/%: $(OBJ)/tests/%.o $(LIBSENSOR) $(LIBANALYSIS) $(LIBSTORE) $(LIBCOMMON)
 	@mkdir -p $(@D)
-	$(CC) $(LDFLAGS) -o $@ $< -L$(LIB) -lsensor -lstore -lcommon $(LDLIBS)
+	$(CC) $(LDFLAGS) -o $@ $< -L$(LIB) -lsensor -lanalysis -lstore -lcommon $(LDLIBS)
 
 # Some tests run the daemons, so build them first.
 test: $(TEST_BINS) $(PROGS)

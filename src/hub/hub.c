@@ -14,6 +14,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "analysis.h"
 #include "log.h"
 #include "msg.h"
 #include "sock.h"
@@ -88,7 +89,10 @@
  *   1  runtime failure (socket, CSV, epoll or timer could not be set up)
  *   2  usage error
  *
- * Not yet: analysis.
+ * Analysis (see analysis.h): every accepted reading is also fed to the
+ * analysis engine, and each tick tells it which sensors are offline (stale,
+ * or sending ERROR readings, as tracked above) and re-evaluates its
+ * diagnoses. It logs WATERING_DETECTED, DIAG_ON, DIAG_OFF and DIAG_UNKNOWN.
  */
 
 #define EXIT_OK      0
@@ -136,6 +140,7 @@ struct sensor_health {
 };
 
 static struct sensor_health health[SENSOR_SOIL + 1]; /* by sensor_id; [0] unused */
+static struct analysis analysis;
 
 static volatile sig_atomic_t stop_requested;
 
@@ -396,6 +401,7 @@ static bool handle_client(int epfd, struct client *c, struct store *store)
         return true;
     totals.readings++;
     health_reading(r);
+    analysis_reading(&analysis, r);
     rc = store_put(store, r);
     if (rc < 0 && rc != -ENOBUFS) /* store logs its own drops */
         log_error(EV_STORE_ERROR, "sensor=%s seq=%u err=%s",
@@ -437,6 +443,9 @@ static void on_tick(int tfd, struct client *clients, int64_t stale_ns, struct st
         }
     }
     health_check(now);
+    for (uint32_t id = SENSOR_LIGHT; id <= SENSOR_SOIL; id++)
+        analysis_set_online(&analysis, id, !health[id].stale && !health[id].errors);
+    analysis_tick(&analysis, now);
     store_flush_due(store);
 }
 
@@ -598,6 +607,7 @@ int main(int argc, char **argv)
     if (set_nonblock(listen_fd) < 0 || epoll_add(epfd, listen_fd, TAG_LISTEN) < 0)
         goto cleanup;
     health_init();
+    analysis_init(&analysis, mono_ns());
     log_info(EV_START, "socket=%s %s=%s stale_ms=%ld flush_rows=%d flush_ms=%ld",
              socket_path, csv_key, csv_val, stale_ms, STORE_FLUSH_ROWS, flush_ms);
     beat_supervisor(mono_ns());

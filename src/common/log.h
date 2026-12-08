@@ -78,7 +78,11 @@ enum log_level {
     X(CHILD_HUNG)       /* no heartbeat for timeout_ms; name= pid= silent_ms= timeout_ms= */ \
     X(SENSOR_FAULT)     /* sensor reads started failing (once per outage); sensor= err= seq= */ \
     X(SENSOR_OK)        /* sensor reads good again after SENSOR_FAULT; sensor= down_ms= failed= seq= */ \
-    X(SYSTEM_STOPPED)   /* supervisor: every child stopped; sig= code= */
+    X(SYSTEM_STOPPED)   /* supervisor: every child stopped; sig= code= */ \
+    X(WATERING_DETECTED) /* sharp soil moisture rise; at= rise_pct= from_pct= to_pct= over_s= */ \
+    X(DIAG_ON)          /* a diagnosis turned on; diag= and the stats behind it */ \
+    X(DIAG_OFF)         /* a diagnosis turned off; diag= on_for_s= */ \
+    X(DIAG_UNKNOWN)     /* diagnosis lacks a sensor; diag= reason=<sensor>_offline, or recovered=1 */
 
 #define LOG_EVENT_ENUM_(name) EV_##name,
 enum log_ev {
