@@ -16,6 +16,8 @@ A child that dies is restarted after a backoff delay: 1s, then doubling with eac
 
 Each child also sends the supervisor a heartbeat every 2s over an inherited socket (fd 3, `--heartbeat-fd=3`), straight from its main loop and independent of the hub connection and of sensor reads. A child that is alive but silent for 10s is hung: the supervisor logs `CHILD_HUNG name=<name> pid=<pid> silent_ms=<ms> timeout_ms=10000`, sends SIGTERM, then SIGKILL 2s later (`SIGNAL ... sig=KILL reason=hang_timeout`), and restarts it with the same backoff as a crash. To try it, run `kill -STOP $(pgrep -x light_proc)` in a second terminal. A failing sensor is not a hang: the sensor logs `SENSOR_FAULT` once and `SENSOR_OK` when reads recover, and keeps running. With the fake backend, `--unplug-file=<path>` on a sensor simulates an unplugged sensor: reads fail with EIO while that file exists.
 
+Children inherit only fds 0-2 and the heartbeat socket on fd 3: every fd the system opens is close-on-exec, and the supervisor marks every fd above 3 close-on-exec before each exec, including fds it inherited without the flag. To check, compare `ls -l /proc/$(pgrep -x light_proc)/fd` before and after a few `kill -9`s; the count stays the same.
+
 To see all 4 processes, with the supervisor as the parent (PPID) of the other three, run this in a second terminal:
 
 ```

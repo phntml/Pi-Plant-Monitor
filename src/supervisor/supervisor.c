@@ -66,6 +66,11 @@
  * read is reported by the sensor and the hub, never here, so an unplugged
  * sensor is not restarted. Hangs are not checked while stopping.
  *
+ * Fds: a child gets only fds 0-2 and its heartbeat socket on fd 3. Every fd
+ * the supervisor opens is close-on-exec, and before each exec the child marks
+ * every fd above 3 close-on-exec too, so fds the supervisor itself inherited
+ * without the flag are not passed on, and restarts leak none.
+ *
  * Exit codes:
  *   0  clean exit (SIGTERM/SIGINT, every child stopped when asked)
  *   1  runtime failure (a child could not be started or had to be killed)
@@ -296,6 +301,11 @@ static int start_child(struct child *c, const char *dir)
         return -err;
     }
 
+    /* For the child's fallback below; sysconf is not async-signal-safe. */
+    long open_max = sysconf(_SC_OPEN_MAX);
+    if (open_max < 0)
+        open_max = 1024; /* indeterminate: the usual default soft limit */
+
     int pfd[2];
     if (pipe2(pfd, O_CLOEXEC) < 0) {
         int err = errno;
@@ -329,6 +339,17 @@ static int start_child(struct child *c, const char *dir)
         if (err == 0 && (sv[1] == HB_CHILD_FD ? fcntl(sv[1], F_SETFD, 0)
                                               : dup2(sv[1], HB_CHILD_FD)) < 0)
             err = errno;
+        /* Everything above fd 3, inherited fds included, closes on exec;
+         * pfd[1] must stay open until then, so mark rather than close. */
+        if (err == 0 && close_range(HB_CHILD_FD + 1, ~0U, CLOSE_RANGE_CLOEXEC) < 0) {
+            if (errno != ENOSYS && errno != EINVAL) {
+                err = errno;
+            } else { /* kernel < 5.11: one fd at a time */
+                for (long fd = HB_CHILD_FD + 1; err == 0 && fd < open_max; fd++)
+                    if (fcntl((int)fd, F_SETFD, FD_CLOEXEC) < 0 && errno != EBADF)
+                        err = errno;
+            }
+        }
         if (err == 0 && sigprocmask(SIG_SETMASK, &orig_mask, NULL) == 0)
             execv(path, c->argv);
         if (err == 0)

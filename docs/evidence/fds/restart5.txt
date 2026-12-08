@@ -1,0 +1,54 @@
+test_supervisor: fds start hub[16105] 0 -> /dev/null
+test_supervisor: fds start hub[16105] 1 -> /tmp/claude-1000/s/426906312062/scratchpad/test.log
+test_supervisor: fds start hub[16105] 2 -> pipe:[44277]
+test_supervisor: fds start hub[16105] 3 -> socket:[41616]
+test_supervisor: fds start hub[16105] 4 -> /tmp/test_supervisor-qbZIj0/docs/evidence/readings/2026-12-08.csv
+test_supervisor: fds start hub[16105] 5 -> anon_inode:[eventpoll]
+test_supervisor: fds start hub[16105] 6 -> anon_inode:[timerfd]
+test_supervisor: fds start hub[16105] 7 -> socket:[36518]
+test_supervisor: fds start hub[16105] 8 -> socket:[36520]
+test_supervisor: fds start hub[16105] 9 -> socket:[36521]
+test_supervisor: fds start hub[16105] count=10
+test_supervisor: fds start light_proc[16107] 0 -> /dev/null
+test_supervisor: fds start light_proc[16107] 1 -> /tmp/claude-1000/s/426906312062/scratchpad/test.log
+test_supervisor: fds start light_proc[16107] 2 -> pipe:[44277]
+test_supervisor: fds start light_proc[16107] 3 -> socket:[41620]
+test_supervisor: fds start light_proc[16107] 4 -> socket:[38420]
+test_supervisor: fds start light_proc[16107] count=5
+test_supervisor: fds start soil_proc[16108] 0 -> /dev/null
+test_supervisor: fds start soil_proc[16108] 1 -> /tmp/claude-1000/s/426906312062/scratchpad/test.log
+test_supervisor: fds start soil_proc[16108] 2 -> pipe:[44277]
+test_supervisor: fds start soil_proc[16108] 3 -> socket:[41623]
+test_supervisor: fds start soil_proc[16108] 4 -> socket:[43207]
+test_supervisor: fds start soil_proc[16108] count=5
+test_supervisor: fds start supervisor[16104] 0 -> /dev/null
+test_supervisor: fds start supervisor[16104] 1 -> /tmp/claude-1000/s/426906312062/scratchpad/test.log
+test_supervisor: fds start supervisor[16104] 2 -> pipe:[44277]
+test_supervisor: fds start supervisor[16104] 3 -> socket:[41615]
+test_supervisor: fds start supervisor[16104] 4 -> socket:[41619]
+test_supervisor: fds start supervisor[16104] 5 -> socket:[41622]
+test_supervisor: fds start supervisor[16104] 20 -> /tmp/test_supervisor-qbZIj0/leak-marker
+test_supervisor: fds after 5 restarts hub[16234] count=10 (start 10)
+test_supervisor: fds restarted hub[16234] 0 -> /dev/null
+test_supervisor: fds restarted hub[16234] 1 -> /tmp/claude-1000/s/426906312062/scratchpad/test.log
+test_supervisor: fds restarted hub[16234] 2 -> pipe:[44277]
+test_supervisor: fds restarted hub[16234] 3 -> socket:[38451]
+test_supervisor: fds restarted hub[16234] 4 -> /tmp/test_supervisor-qbZIj0/docs/evidence/readings/2026-12-08.csv
+test_supervisor: fds restarted hub[16234] 5 -> anon_inode:[eventpoll]
+test_supervisor: fds restarted hub[16234] 6 -> anon_inode:[timerfd]
+test_supervisor: fds restarted hub[16234] 7 -> socket:[40403]
+test_supervisor: fds restarted hub[16234] 8 -> socket:[40404]
+test_supervisor: fds restarted hub[16234] 9 -> socket:[40405]
+test_supervisor: fds after 5 restarts light_proc[16210] count=5 (start 5)
+test_supervisor: fds restarted light_proc[16210] 0 -> /dev/null
+test_supervisor: fds restarted light_proc[16210] 1 -> /tmp/claude-1000/s/426906312062/scratchpad/test.log
+test_supervisor: fds restarted light_proc[16210] 2 -> pipe:[44277]
+test_supervisor: fds restarted light_proc[16210] 3 -> socket:[38439]
+test_supervisor: fds restarted light_proc[16210] 4 -> socket:[42121]
+test_supervisor: fds after 5 restarts soil_proc[16211] count=5 (start 5)
+test_supervisor: fds restarted soil_proc[16211] 0 -> /dev/null
+test_supervisor: fds restarted soil_proc[16211] 1 -> /tmp/claude-1000/s/426906312062/scratchpad/test.log
+test_supervisor: fds restarted soil_proc[16211] 2 -> pipe:[44277]
+test_supervisor: fds restarted soil_proc[16211] 3 -> socket:[38442]
+test_supervisor: fds restarted soil_proc[16211] 4 -> socket:[32446]
+test_supervisor: fds after 5 restarts supervisor count=7 (start 7)

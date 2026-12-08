@@ -32,6 +32,11 @@
  * CHILD_STARTED with a new pid that is again its child. Afterwards all three
  * restarted children stop cleanly.
  *
+ * Fd hygiene: the supervisor is started holding an fd without close-on-exec
+ * (leak-marker). No child may hold it, and after 5 restarts of every child
+ * (kill -9; sensors, then the hub) each child's /proc/<pid>/fd count, and the
+ * supervisor's, must equal its count after the first start.
+ *
  * Crash loop: with a light_proc that crashes on every start, the supervisor
  * restarts it with attempt=1,2,3 and delay_ms=1000,2000,4000, and the starts
  * are at least that far apart, at increasing intervals. The other children
@@ -264,6 +269,188 @@ static void test_kill9_each_child(void)
     /* Every restarted child stops cleanly; the restarted hub removes its socket. */
     assert(stop_system(sup, err) == CHILDREN);
     assert(access("hub.sock", F_OK) != 0);
+}
+
+#define FD_RESTARTS 5
+#define LEAK_MARKER "leak-marker"
+
+/* Number of fds pid holds, from /proc/<pid>/fd. */
+static int count_fds(long pid)
+{
+    char path[64];
+    assert(snprintf(path, sizeof path, "/proc/%ld/fd", pid) < (int)sizeof path);
+    DIR *d = opendir(path);
+    assert(d != NULL);
+    int n = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL)
+        if (e->d_name[0] != '.')
+            n++;
+    assert(closedir(d) == 0);
+    return n;
+}
+
+/* Print pid's fds and their targets; true if any target ends in suffix. */
+static bool dump_fds(const char *tag, const char *name, long pid, const char *suffix)
+{
+    char path[64];
+    assert(snprintf(path, sizeof path, "/proc/%ld/fd", pid) < (int)sizeof path);
+    DIR *d = opendir(path);
+    assert(d != NULL);
+    bool found = false;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.')
+            continue;
+        char link[128], target[512];
+        assert(snprintf(link, sizeof link, "%s/%s", path, e->d_name) < (int)sizeof link);
+        ssize_t n = readlink(link, target, sizeof target - 1);
+        if (n < 0) /* opendir's own fd, already closed */
+            continue;
+        target[n] = '\0';
+        fprintf(stderr, "test_supervisor: fds %s %s[%ld] %s -> %s\n",
+                tag, name, pid, e->d_name, target);
+        size_t tl = (size_t)n, sl = strlen(suffix);
+        if (tl >= sl && strcmp(target + tl - sl, suffix) == 0)
+            found = true;
+    }
+    assert(closedir(d) == 0);
+    return found;
+}
+
+/* pid's fd count once it has stayed the same for 500 ms (sockets to peers
+ * that just died or connected settle within that). */
+static int stable_fd_count(long pid)
+{
+    const struct timespec tick = { .tv_sec = 0, .tv_nsec = 100 * 1000000L };
+    int last = count_fds(pid), same = 0;
+    for (int i = 0; i < 50 && same < 5; i++) {
+        assert(nanosleep(&tick, NULL) == 0);
+        int n = count_fds(pid);
+        same = n == last ? same + 1 : 0;
+        last = n;
+    }
+    assert(same >= 5);
+    return last;
+}
+
+/*
+ * SIGKILL the children in which[0..n), then follow each through CHILD_RESTART
+ * attempt=attempt and CHILD_STARTED (its new pid goes into pids) until it is
+ * up: a sensor logs START; after the hub, both sensors log HUB_RECONNECTED.
+ */
+static void restart_round(FILE *err, pid_t sup, long pids[CHILDREN], const int *which, int n,
+                          unsigned attempt)
+{
+    bool killed[CHILDREN] = { false }, started[CHILDREN] = { false };
+    bool ready[CHILDREN] = { false };
+    for (int k = 0; k < n; k++) {
+        killed[which[k]] = true;
+        assert(kill((pid_t)pids[which[k]], SIGKILL) == 0);
+    }
+    for (;;) {
+        bool done = true;
+        for (int i = 0; i < CHILDREN; i++) {
+            if (killed[i] && (!started[i] || !ready[i]))
+                done = false;
+            if (killed[0] && i > 0 && !ready[i]) /* hub restarted: sensors reconnect */
+                done = false;
+        }
+        if (done)
+            break;
+
+        char line[1024], name[32];
+        assert(fgets(line, sizeof line, err) != NULL); /* supervisor must not exit */
+        fputs(line, stderr);
+        const char *ev;
+        if ((ev = strstr(line, "] CHILD_RESTART ")) != NULL) {
+            unsigned got;
+            assert(sscanf(ev, "] CHILD_RESTART name=%31s attempt=%u", name, &got) == 2);
+            bool ours = false;
+            for (int i = 0; i < CHILDREN; i++)
+                ours |= killed[i] && strcmp(name, names[i]) == 0;
+            assert(ours && got == attempt);
+        }
+        if ((ev = strstr(line, "] CHILD_STARTED ")) != NULL) {
+            long pid;
+            assert(sscanf(ev, "] CHILD_STARTED name=%31s pid=%ld", name, &pid) == 2);
+            int i = 0;
+            while (i < CHILDREN && strcmp(name, names[i]) != 0)
+                i++;
+            assert(i < CHILDREN && killed[i] && !started[i]);
+            assert(parent_of(pid) == (long)sup);
+            pids[i] = pid;
+            started[i] = true;
+            if (i == 0)
+                ready[0] = true; /* the sensors' reconnects show it is up */
+        }
+        for (int i = 1; i < CHILDREN; i++) {
+            char who[48];
+            assert(snprintf(who, sizeof who, " %s[", names[i]) < (int)sizeof who);
+            const char *p = strstr(line, who);
+            if (p == NULL)
+                continue;
+            long pid = atol(p + strlen(who));
+            if (killed[i] && strstr(line, "] START ") != NULL) {
+                assert(started[i] ? pid == pids[i] : true);
+                ready[i] = true;
+                pids[i] = pid; /* START may come before CHILD_STARTED */
+            }
+            if (killed[0] && !killed[i] && strstr(line, "] HUB_RECONNECTED ") != NULL) {
+                assert(pid == pids[i]);
+                ready[i] = true;
+            }
+        }
+    }
+}
+
+static void test_fd_stable_across_restarts(void)
+{
+    /* An fd the supervisor inherits without close-on-exec; its children must
+     * never get it. */
+    int fd = open(LEAK_MARKER, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    assert(fd >= 0);
+    /* Well above fd 3, which the heartbeat socket would replace anyway;
+     * dup2 leaves it without close-on-exec. */
+    int leak = dup2(fd, 20);
+    assert(leak == 20 && close(fd) == 0);
+    FILE *err;
+    long pids[CHILDREN];
+    pid_t sup = start_system(&err, pids);
+    assert(close(leak) == 0);
+
+    int base[CHILDREN], sup_base = stable_fd_count(sup);
+    for (int i = 0; i < CHILDREN; i++) {
+        base[i] = stable_fd_count(pids[i]);
+        assert(!dump_fds("start", names[i], pids[i], "/" LEAK_MARKER));
+        fprintf(stderr, "test_supervisor: fds start %s[%ld] count=%d\n", names[i], pids[i],
+                base[i]);
+    }
+    assert(dump_fds("start", "supervisor", sup, "/" LEAK_MARKER)); /* the plant took */
+
+    /* Sensors and hub in separate steps: a sensor that starts before the hub
+     * listens exits on its first connect. */
+    static const int sensors[] = { 1, 2 }, hub[] = { 0 };
+    for (unsigned r = 1; r <= FD_RESTARTS; r++) {
+        restart_round(err, sup, pids, sensors, 2, r);
+        restart_round(err, sup, pids, hub, 1, r);
+    }
+
+    for (int i = 0; i < CHILDREN; i++) {
+        int now = stable_fd_count(pids[i]);
+        fprintf(stderr, "test_supervisor: fds after %d restarts %s[%ld] count=%d (start %d)\n",
+                FD_RESTARTS, names[i], pids[i], now, base[i]);
+        assert(!dump_fds("restarted", names[i], pids[i], "/" LEAK_MARKER));
+        assert(now == base[i]);
+    }
+    int sup_now = stable_fd_count(sup);
+    fprintf(stderr, "test_supervisor: fds after %d restarts supervisor count=%d (start %d)\n",
+            FD_RESTARTS, sup_now, sup_base);
+    assert(sup_now == sup_base); /* no heartbeat socket left behind */
+
+    assert(stop_system(sup, err) == CHILDREN);
+    assert(access("hub.sock", F_OK) != 0);
+    assert(unlink(LEAK_MARKER) == 0);
 }
 
 /* Copy the supervisor into dir/supervisor, so that it looks for its children
@@ -553,6 +740,7 @@ int main(int argc, char **argv)
 
     test_clean_shutdown();
     test_kill9_each_child();
+    test_fd_stable_across_restarts();
     test_crash_loop_backoff();
     test_hang_sigstop();
     test_unplugged_sensor_no_restart();
