@@ -23,7 +23,16 @@
  * its children, and both sensors must reach the hub.
  *
  * Clean shutdown: on SIGTERM every child must exit 0 (CHILD_EXITED code=0),
- * the hub last, then the supervisor, leaving no process or socket behind.
+ * the hub last, then the supervisor, which logs SYSTEM_STOPPED sig=TERM code=0
+ * then STOP, leaving no process or socket behind.
+ *
+ * Ctrl+C: SIGINT to the supervisor's whole process group, as a terminal sends
+ * it, must reach only the supervisor: each sensor must exit on the SIGTERM it
+ * forwards (SENSOR_EXIT ... sig=TERM), the sensors before the hub, all with
+ * code=0 and none restarted; then SYSTEM_STOPPED sig=INT code=0 and STOP. No
+ * child process or process group may remain, and the CSV must be complete:
+ * header first, every row whole (6 fields, '\n'-terminated), and for each
+ * sensor exactly seqs 0..N-1, where N is the readings= its STOP line reports.
  *
  * Child deaths: kill -9 on each child in turn must produce CHILD_EXITED with
  * its name, pid and sig=KILL, and the child must already be reaped: a zombie
@@ -132,6 +141,9 @@ static pid_t spawn_supervisor(const char *path, FILE **err)
          * than leave it restarting children and holding the output open. */
         if (prctl(PR_SET_PDEATHSIG, SIGTERM) < 0 || getppid() != parent)
             _exit(127);
+        /* Own group, so a test can signal it as a terminal's Ctrl+C does. */
+        if (setpgid(0, 0) < 0)
+            _exit(127);
         if (dup2(pfd[1], STDERR_FILENO) < 0)
             _exit(127);
         close(pfd[0]);
@@ -187,7 +199,7 @@ static int stop_system(pid_t sup, FILE *err)
 {
     assert(kill(sup, SIGTERM) == 0);
     char line[1024];
-    int exited = 0, stopped = 0;
+    int exited = 0, stopped = 0, system_stopped = 0;
     bool hub_exited = false;
     while (fgets(line, sizeof line, err) != NULL) {
         fputs(line, stderr);
@@ -202,10 +214,16 @@ static int stop_system(pid_t sup, FILE *err)
             hub_exited = strcmp(name, "hub") == 0;
             exited++;
         }
+        if (strstr(line, " supervisor[") != NULL &&
+            strstr(line, "] SYSTEM_STOPPED sig=TERM code=0") != NULL) {
+            assert(stopped == 0); /* before STOP */
+            system_stopped++;
+        }
         if (strstr(line, " supervisor[") != NULL && strstr(line, "] STOP") != NULL)
             stopped++;
     }
     assert(fclose(err) == 0);
+    assert(system_stopped == 1);
     assert(stopped == 1);
     assert(exited == 0 || hub_exited);
 
@@ -228,6 +246,123 @@ static void test_clean_shutdown(void)
     for (int i = 0; i < CHILDREN; i++)
         assert(kill((pid_t)pids[i], 0) < 0 && errno == ESRCH);
     assert(access("hub.sock", F_OK) != 0); /* the hub removed it */
+}
+
+/* Check one CSV: header, whole rows; count each sensor's rows into rows[]
+ * (0: light, 1: soil) and mark their seqs in seen[][]. */
+#define CSV_MAX_SEQ 4096
+static void check_csv(const char *path, long rows[2], bool seen[2][CSV_MAX_SEQ])
+{
+    FILE *f = fopen(path, "r");
+    assert(f != NULL);
+    char line[256];
+    assert(fgets(line, sizeof line, f) != NULL);
+    assert(strcmp(line, "wall_time,mono_ns,sensor,seq,value,flags\n") == 0);
+    while (fgets(line, sizeof line, f) != NULL) {
+        size_t len = strlen(line);
+        assert(len > 0 && line[len - 1] == '\n'); /* whole row, last one too */
+        int commas = 0;
+        for (size_t i = 0; i < len; i++)
+            commas += line[i] == ',';
+        assert(commas == 5);
+        char sensor[16];
+        unsigned long seq;
+        assert(sscanf(line, "%*[^,],%*[^,],%15[^,],%lu,", sensor, &seq) == 2);
+        int k = strcmp(sensor, "light") == 0 ? 0 : strcmp(sensor, "soil") == 0 ? 1 : -1;
+        assert(k >= 0 && seq < CSV_MAX_SEQ);
+        assert(!seen[k][seq]); /* no duplicates */
+        seen[k][seq] = true;
+        rows[k]++;
+    }
+    assert(!ferror(f) && fclose(f) == 0);
+}
+
+static void test_ctrl_c(void)
+{
+    remove_csvs(); /* only this run's readings */
+    FILE *err;
+    long pids[CHILDREN];
+    pid_t sup = start_system(&err, pids);
+    struct timespec run = { .tv_sec = 3 }; /* a few readings from each sensor */
+    while (nanosleep(&run, &run) < 0)
+        assert(errno == EINTR);
+
+    assert(kill(-sup, SIGINT) == 0); /* the whole group, as Ctrl+C */
+    char line[1024];
+    int exited = 0, sensor_term = 0, system_stopped = 0, stopped = 0;
+    bool hub_exited = false;
+    long readings[2] = { -1, -1 }; /* light, soil: from their STOP lines */
+    while (fgets(line, sizeof line, err) != NULL) {
+        fputs(line, stderr);
+        assert(strstr(line, "] CHILD_RESTART ") == NULL);
+        const char *ev = strstr(line, "] CHILD_EXITED ");
+        if (ev != NULL) {
+            char name[32];
+            long pid;
+            int code;
+            assert(sscanf(ev, "] CHILD_EXITED name=%31s pid=%ld code=%d", name, &pid, &code) == 3);
+            assert(code == 0);
+            assert(!hub_exited); /* hub last */
+            hub_exited = strcmp(name, "hub") == 0;
+            exited++;
+        }
+        bool sensor = strstr(line, "_proc[") != NULL;
+        if (sensor && strstr(line, "] SENSOR_EXIT ") != NULL) {
+            assert(strstr(line, " sig=TERM ") != NULL); /* forwarded, not the INT */
+            sensor_term++;
+        }
+        ev = strstr(line, "] STOP ");
+        if (sensor && ev != NULL) {
+            int k = strstr(line, "light_proc[") != NULL ? 0 : 1;
+            long lost;
+            assert(readings[k] < 0);
+            assert(sscanf(ev, "] STOP readings=%ld heartbeats=%*u missed=%*u lost=%ld",
+                          &readings[k], &lost) == 2);
+            assert(lost == 0);
+        }
+        if (strstr(line, " supervisor[") != NULL) {
+            if (strstr(line, "] SYSTEM_STOPPED sig=INT code=0") != NULL) {
+                assert(stopped == 0);
+                system_stopped++;
+            }
+            if (strstr(line, "] STOP") != NULL)
+                stopped++;
+        }
+    }
+    assert(fclose(err) == 0);
+    assert(exited == CHILDREN && hub_exited && sensor_term == 2);
+    assert(system_stopped == 1 && stopped == 1);
+    int status;
+    assert(waitpid(sup, &status, 0) == sup);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    for (int i = 0; i < CHILDREN; i++) { /* no child, nor anything in its group */
+        assert(kill((pid_t)pids[i], 0) < 0 && errno == ESRCH);
+        assert(kill(-(pid_t)pids[i], 0) < 0 && errno == ESRCH);
+    }
+
+    /* Complete CSV: every reading each sensor sent, once. */
+    static bool seen[2][CSV_MAX_SEQ];
+    memset(seen, 0, sizeof seen);
+    long rows[2] = { 0, 0 };
+    DIR *d = opendir(dirs[2]);
+    assert(d != NULL);
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.')
+            continue;
+        char path[512];
+        assert(snprintf(path, sizeof path, "%s/%s", dirs[2], e->d_name) < (int)sizeof path);
+        check_csv(path, rows, seen);
+    }
+    assert(closedir(d) == 0);
+    for (int k = 0; k < 2; k++) {
+        fprintf(stderr, "test_supervisor: ctrl-c %s rows=%ld readings=%ld\n",
+                k == 0 ? "light" : "soil", rows[k], readings[k]);
+        assert(readings[k] > 0 && readings[k] <= CSV_MAX_SEQ);
+        assert(rows[k] == readings[k]);
+        for (long q = 0; q < readings[k]; q++)
+            assert(seen[k][q]);
+    }
 }
 
 static void test_kill9_each_child(void)
@@ -864,6 +999,7 @@ int main(int argc, char **argv)
         assert(mkdir(dirs[i], 0755) == 0);
 
     test_clean_shutdown();
+    test_ctrl_c();
     test_kill9_each_child();
     test_fd_stable_across_restarts();
     test_crash_loop_backoff();

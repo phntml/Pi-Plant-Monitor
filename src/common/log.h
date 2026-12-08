@@ -77,7 +77,8 @@ enum log_level {
     X(CHILD_EXITED)     /* supervisor reaped a child; name= pid= code=|sig= */ \
     X(CHILD_HUNG)       /* no heartbeat for timeout_ms; name= pid= silent_ms= timeout_ms= */ \
     X(SENSOR_FAULT)     /* sensor reads started failing (once per outage); sensor= err= seq= */ \
-    X(SENSOR_OK)        /* sensor reads good again after SENSOR_FAULT; sensor= down_ms= failed= seq= */
+    X(SENSOR_OK)        /* sensor reads good again after SENSOR_FAULT; sensor= down_ms= failed= seq= */ \
+    X(SYSTEM_STOPPED)   /* supervisor: every child stopped; sig= code= */
 
 #define LOG_EVENT_ENUM_(name) EV_##name,
 enum log_ev {

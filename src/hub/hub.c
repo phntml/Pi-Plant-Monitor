@@ -70,7 +70,10 @@
  * writer thread does the disk write and fsync, so a slow disk never stalls
  * receiving. Rows are flushed at STORE_FLUSH_ROWS rows, or when the oldest is
  * --flush-ms old; the age is checked each tick, so that can be one tick late.
- * All buffered rows are written before the hub exits.
+ * All buffered rows are written before the hub exits. So is everything
+ * clients had already sent: on SIGTERM/SIGINT each client's socket is read
+ * until empty (at most HUB_DRAIN_MAX messages, in case one keeps sending)
+ * before it is closed, so a sensor stopped just before the hub loses nothing.
  *
  * Supervisor heartbeats: with --heartbeat-fd=N (an inherited socket; the
  * supervisor passes 3), a datagram goes to it at START and then from the
@@ -97,6 +100,7 @@
 #define HUB_MAX_CLIENTS      8
 #define HUB_BACKLOG          8
 #define HUB_TICK_MS          1000L
+#define HUB_DRAIN_MAX        1024  /* messages read per client at exit */
 #define HUB_STALE_MS_DEFAULT 6000L /* 3x the sensors' 2 s heartbeat */
 #define HUB_SUP_HEARTBEAT_MS 2000L /* design doc: heartbeats every 2 s */
 
@@ -327,15 +331,17 @@ static void health_check(int64_t now)
     }
 }
 
-static void handle_client(int epfd, struct client *c, struct store *store)
+/* Receive and act on one message from c. Returns true if one was received
+ * (even a bad one) and c is still connected. */
+static bool handle_client(int epfd, struct client *c, struct store *store)
 {
     struct msg m;
     int rc = sock_recv(c->fd, &m);
     if (rc == -EAGAIN || rc == -EWOULDBLOCK)
-        return; /* spurious wake-up; nothing queued */
+        return false; /* spurious wake-up; nothing queued */
     if (rc == SOCK_DISCONNECTED) {
         drop_client(epfd, c);
-        return;
+        return false;
     }
 
     /* Anything the peer sent, even a malformed packet, shows it is alive. */
@@ -349,12 +355,12 @@ static void handle_client(int epfd, struct client *c, struct store *store)
     }
     if (rc == -EMSGSIZE || rc == -EBADMSG) {
         log_warn(EV_BAD_MSG, "from=%s reason=size", client_name(c));
-        return;
+        return true;
     }
     if (rc < 0) {
         log_warn(EV_SYSCALL_FAIL, "op=recv sensor=%s err=%s", client_name(c), strerror(-rc));
         drop_client(epfd, c);
-        return;
+        return false;
     }
 
     uint32_t id;
@@ -367,33 +373,34 @@ static void handle_client(int epfd, struct client *c, struct store *store)
         break;
     default:
         log_warn(EV_BAD_MSG, "from=%s reason=type type=%u", client_name(c), m.type);
-        return;
+        return true;
     }
 
     if (sensor_kind_name(id) == NULL) {
         log_warn(EV_BAD_MSG, "from=%s reason=sensor_id sensor_id=%u", client_name(c), id);
-        return;
+        return true;
     }
     if (c->sensor_id != 0 && id != c->sensor_id) {
         log_warn(EV_BAD_MSG, "from=%s reason=sensor_id_mismatch sensor_id=%u",
                  client_name(c), id);
-        return;
+        return true;
     }
     c->sensor_id = id;
     if (m.type == MSG_HEARTBEAT) {
         health_heartbeat(&m.u.heartbeat);
-        return;
+        return true;
     }
 
     const struct msg_reading *r = &m.u.reading;
     if (!check_seq(c, r->seq))
-        return;
+        return true;
     totals.readings++;
     health_reading(r);
     rc = store_put(store, r);
     if (rc < 0 && rc != -ENOBUFS) /* store logs its own drops */
         log_error(EV_STORE_ERROR, "sensor=%s seq=%u err=%s",
                   client_name(c), r->seq, strerror(-rc));
+    return true;
 }
 
 /* Tell the supervisor the loop is alive, if it is listening. */
@@ -614,7 +621,7 @@ int main(int argc, char **argv)
             else if (tag == TAG_TIMER)
                 tick_ready = true;
             else if (tag < HUB_MAX_CLIENTS && clients[tag].fd >= 0)
-                handle_client(epfd, &clients[tag], &store);
+                (void)handle_client(epfd, &clients[tag], &store);
         }
         if (accept_ready)
             accept_client(epfd, listen_fd, clients);
@@ -622,6 +629,11 @@ int main(int argc, char **argv)
             on_tick(tfd, clients, stale_ns, &store);
     }
     log_info(EV_SIGNAL, "stopping");
+    /* Store what the clients had already sent before closing them. */
+    for (int i = 0; i < HUB_MAX_CLIENTS; i++)
+        for (int n = 0; clients[i].fd >= 0 && n < HUB_DRAIN_MAX &&
+                        handle_client(epfd, &clients[i], &store); n++)
+            ;
     exit_code = EXIT_OK;
 
 cleanup:

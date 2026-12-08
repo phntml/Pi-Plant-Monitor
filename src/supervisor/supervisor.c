@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -46,7 +47,16 @@
  *
  * On SIGTERM/SIGINT the children are stopped in reverse order of dependency:
  * the sensors, then the hub, so it stores their last readings. A child that
- * ignores SIGTERM for STOP_TIMEOUT_MS is killed.
+ * ignores SIGTERM for STOP_TIMEOUT_MS is killed. From the first stop signal on
+ * nothing is restarted, and pending restarts are cancelled. Once every child
+ * is gone, SYSTEM_STOPPED sig=TERM|INT|none code=<exit code> is logged (then
+ * STOP, on a clean exit).
+ *
+ * Each child runs in its own process group, so Ctrl+C in a terminal (SIGINT
+ * to the foreground group) reaches only the supervisor, which then stops the
+ * children in the order above rather than all at once. In exchange, each
+ * child is sent SIGTERM by the kernel if the supervisor dies
+ * (PR_SET_PDEATHSIG), so it is not left running.
  *
  * A child that dies while the system runs is restarted after a delay: 1s
  * after its first death, doubling with each consecutive one, at most 60s.
@@ -293,6 +303,9 @@ static int next_signal(int64_t timeout_ms)
     } else if (stop_signal == 0) {
         stop_signal = sig;
         log_info(EV_SIGNAL, "sig=%s", sig == SIGTERM ? "TERM" : "INT");
+        stopping = true; /* a death from now on is not restarted */
+        for (int i = 0; i < CHILD_COUNT; i++)
+            children[i].restart_at_ms = 0;
     }
     return 0;
 }
@@ -349,6 +362,7 @@ static int start_child(struct child *c, const char *dir)
         return -err;
     }
 
+    pid_t parent = getpid();
     pid_t pid = fork();
     if (pid < 0) {
         int err = errno;
@@ -363,7 +377,13 @@ static int start_child(struct child *c, const char *dir)
         /* Move the exec-status pipe off HB_CHILD_FD if it is there, then
          * put the heartbeat end on it without CLOEXEC. */
         int err = 0;
-        if (pfd[1] == HB_CHILD_FD) {
+        /* Own process group: a terminal's SIGINT goes to the supervisor
+         * only. SIGTERM if the supervisor dies, unless it already has. */
+        if (setpgid(0, 0) < 0 || prctl(PR_SET_PDEATHSIG, SIGTERM) < 0)
+            err = errno;
+        else if (getppid() != parent)
+            err = ESRCH;
+        if (err == 0 && pfd[1] == HB_CHILD_FD) {
             int moved = fcntl(pfd[1], F_DUPFD_CLOEXEC, HB_CHILD_FD + 1);
             if (moved < 0)
                 err = errno;
@@ -782,6 +802,10 @@ int main(int argc, char **argv)
         exit_code = EXIT_RUNTIME;
     for (int i = 0; i < CHILD_COUNT; i++)
         close_hb(&children[i]); /* any not yet reaped */
+    log_event(exit_code == EXIT_OK ? LOG_LEVEL_INFO : LOG_LEVEL_WARN, EV_SYSTEM_STOPPED,
+              "sig=%s code=%d",
+              stop_signal == SIGTERM ? "TERM" : stop_signal == SIGINT ? "INT" : "none",
+              exit_code);
     if (exit_code == EXIT_OK)
         log_info(EV_STOP, NULL);
     return exit_code;
