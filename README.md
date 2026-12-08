@@ -28,6 +28,30 @@ ps -o pid,ppid,args -p $(pgrep -x supervisor) --ppid $(pgrep -x supervisor)
 
 Stop everything with Ctrl-C, or `kill $(pgrep -x supervisor)`.
 
+### Keeping it running after the terminal or SSH session closes
+
+Started in the foreground as above, the system stops when its terminal closes or the SSH connection drops: the supervisor gets SIGHUP, which it does not handle, so it exits, and the kernel then sends each child SIGTERM. For a long run such as the 48h soak, start it in one of these ways instead. In each, the log goes to `plant.log` so the [Status CLI](#status-cli) can read it.
+
+**tmux (recommended).** tmux keeps the session alive on the Pi after you disconnect, and you can reattach to see the output or stop it with Ctrl-C. Install it once with `sudo apt install tmux`, then:
+
+```
+tmux new -s plant                              # start a session named "plant"
+cd <repo root>
+./build/bin/supervisor 2>>plant.log            # starts the system
+```
+
+Detach with Ctrl-b then d; the system keeps running, and you can log out. Later, reconnect and run `tmux attach -t plant` to get back to it (`tmux ls` lists sessions). To watch the log live instead, run `tail -f plant.log` in the session. Stop it with Ctrl-C inside the session, or `kill $(pgrep -x supervisor)` from anywhere. The same works with `screen` (`screen -S plant`, detach with Ctrl-a then d, reattach with `screen -r plant`).
+
+**nohup.** Without tmux, start it in the background with SIGHUP ignored, from the repo root:
+
+```
+nohup ./build/bin/supervisor >/dev/null 2>>plant.log &
+```
+
+It survives logout; follow it with `tail -f plant.log` and stop it with `kill $(pgrep -x supervisor)`. Unlike tmux, there is no terminal to come back to, so everything you see is in `plant.log`.
+
+Neither way survives a reboot or power loss of the Pi; after one, start the system again the same way. Check that it is up with `pgrep -a supervisor` or `ui/plant.py status`.
+
 ## Status CLI
 
 `ui/plant.py` is the terminal interface, meant to be run on the Pi while the system runs on the real sensors. It only reads what the daemons wrote: the daily CSVs and the log. The daemons log to stderr, so start the system from the repo root with its log saved to a file:
