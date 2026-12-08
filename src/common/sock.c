@@ -165,16 +165,30 @@ int sock_heartbeat_fd(const char *arg)
     return fd;
 }
 
-int sock_heartbeat(int fd)
+/* Send one heartbeat datagram of len bytes; see sock_heartbeat(). */
+static int send_beat(int fd, const void *buf, size_t len)
 {
-    static const char beat = 'h';
     ssize_t n;
     do {
-        n = send(fd, &beat, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+        n = send(fd, buf, len, MSG_DONTWAIT | MSG_NOSIGNAL);
     } while (n < 0 && errno == EINTR);
     if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
         return -errno;
     return 0;
+}
+
+int sock_heartbeat(int fd)
+{
+    static const char beat = 'h';
+    return send_beat(fd, &beat, 1);
+}
+
+int sock_heartbeat_stats(int fd, const struct sock_hub_stats *s)
+{
+    unsigned char buf[SOCK_HUB_BEAT_SIZE];
+    buf[0] = 'h';
+    memcpy(buf + 1, s, sizeof *s);
+    return send_beat(fd, buf, sizeof buf);
 }
 
 int sock_close(int fd)

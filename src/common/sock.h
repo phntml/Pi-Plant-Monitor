@@ -60,6 +60,22 @@ int sock_heartbeat_fd(const char *arg);
  */
 int sock_heartbeat(int fd);
 
+/*
+ * The hub's heartbeat also carries its running totals, so the supervisor can
+ * report them: one datagram of the 'h' byte then this struct, in host byte
+ * order (both ends are on the same machine). Counts are since the hub started.
+ */
+struct sock_hub_stats {
+    uint64_t readings;   /* readings accepted (passed the seq check) */
+    uint64_t seq_gaps;   /* SEQ_GAP events */
+    uint64_t seq_missed; /* readings skipped over, summed across gaps */
+};
+
+#define SOCK_HUB_BEAT_SIZE (1 + sizeof(struct sock_hub_stats))
+
+/* sock_heartbeat(), with s appended. Same return values. */
+int sock_heartbeat_stats(int fd, const struct sock_hub_stats *s);
+
 /* Close fd, logging any error. Returns 0 or -errno. */
 int sock_close(int fd);
 

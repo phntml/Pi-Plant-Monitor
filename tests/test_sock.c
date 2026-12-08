@@ -90,6 +90,25 @@ int main(void)
     assert(sock_close(lfd) == 0);
     assert(unlink(path) == 0);
 
+    /* Supervisor heartbeats: a plain beat is 1 byte, the hub's carries its
+     * totals after the 'h', in one datagram. */
+    int hb_sv[2];
+    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, hb_sv) == 0);
+    unsigned char beat[64];
+    assert(sock_heartbeat(hb_sv[1]) == 0);
+    assert(recv(hb_sv[0], beat, sizeof beat, 0) == 1 && beat[0] == 'h');
+    const struct sock_hub_stats st = { .readings = 12345, .seq_gaps = 2, .seq_missed = 7 };
+    assert(sock_heartbeat_stats(hb_sv[1], &st) == 0);
+    assert(recv(hb_sv[0], beat, sizeof beat, 0) == (ssize_t)SOCK_HUB_BEAT_SIZE);
+    struct sock_hub_stats st_got;
+    memcpy(&st_got, beat + 1, sizeof st_got);
+    assert(beat[0] == 'h' && st_got.readings == 12345 && st_got.seq_gaps == 2 &&
+           st_got.seq_missed == 7);
+    assert(sock_close(hb_sv[0]) == 0);
+    /* Closed peer: an error, but no SIGPIPE. */
+    assert(sock_heartbeat_stats(hb_sv[1], &st) == -ECONNREFUSED);
+    assert(sock_close(hb_sv[1]) == 0);
+
     printf("test_sock: all asserts passed\n");
     return 0;
 }

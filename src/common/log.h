@@ -50,7 +50,7 @@ enum log_level {
 #define LOG_EVENTS(X)                                                          \
     X(START)            /* daemon started; first line it logs */              \
     X(STOP)             /* daemon exiting cleanly; last line it logs */       \
-    X(HEARTBEAT)        /* periodic liveness record */                        \
+    X(HEARTBEAT)        /* periodic liveness record; supervisor: hourly status, see supervisor.c */ \
     X(HEARTBEAT_MISSED) /* a peer's heartbeat is overdue */                   \
     X(CHILD_SPAWN)      /* supervisor started a child */                      \
     X(CHILD_EXIT)       /* unused; superseded by CHILD_EXITED */              \

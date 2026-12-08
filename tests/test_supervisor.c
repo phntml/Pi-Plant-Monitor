@@ -54,6 +54,12 @@
  * mid-run makes its reads fail for longer than the hang timeout plus grace;
  * that must log SENSOR_FAULT exactly once and no CHILD_HUNG, CHILD_EXITED or
  * CHILD_RESTART. Removing the file logs SENSOR_OK from the same pid.
+ *
+ * Status line: with --status-ms=1000, the supervisor logs HEARTBEAT every
+ * second. Every key must be there, in order, with an integer value; live
+ * children show their pid and a positive RSS. Killing a sensor bumps its
+ * restarts and changes its pid; killing the hub does too, and the hub's
+ * reading totals never go down across its restart.
  */
 
 #define CHILDREN 3
@@ -93,6 +99,7 @@ static void remove_csvs(void)
 }
 
 static char prog[512]; /* absolute path of the supervisor */
+static const char *sup_extra_arg; /* one more supervisor argument, or NULL */
 static char bindir[512]; /* directory holding prog and the real children */
 
 static long long mono_ms(void)
@@ -129,7 +136,7 @@ static pid_t spawn_supervisor(const char *path, FILE **err)
             _exit(127);
         close(pfd[0]);
         close(pfd[1]);
-        execl(path, "supervisor", "--backend=fake", (char *)NULL);
+        execl(path, "supervisor", "--backend=fake", sup_extra_arg, (char *)NULL);
         _exit(127);
     }
     assert(close(pfd[1]) == 0);
@@ -716,6 +723,124 @@ static void test_unplugged_sensor_no_restart(void)
     assert(rmdir("bin") == 0);
 }
 
+struct status {
+    long long uptime_s;
+    long long alive[CHILDREN], pid[CHILDREN], rss_kb[CHILDREN], restarts[CHILDREN];
+    long long readings, seq_gaps, seq_missed;
+};
+
+/* Parse a status line's message: every key in order, each an integer. */
+static void parse_status(const char *line, struct status *st)
+{
+    const char *msg = strstr(line, "] HEARTBEAT ");
+    assert(msg != NULL && strstr(line, " INFO supervisor[") != NULL);
+    msg += strlen("] HEARTBEAT ");
+
+    enum { NKEYS = 1 + 4 * CHILDREN + 3 };
+    char keys[NKEYS][32];
+    long long *vals[NKEYS];
+    int k = 0;
+    snprintf(keys[k], sizeof keys[k], "uptime_s");
+    vals[k++] = &st->uptime_s;
+    static const char *const fields[] = { "alive", "pid", "rss_kb", "restarts" };
+    for (int i = 0; i < CHILDREN; i++) {
+        long long *dst[] = { &st->alive[i], &st->pid[i], &st->rss_kb[i], &st->restarts[i] };
+        for (int f = 0; f < 4; f++) {
+            snprintf(keys[k], sizeof keys[k], "%s.%s", names[i], fields[f]);
+            vals[k++] = dst[f];
+        }
+    }
+    snprintf(keys[k], sizeof keys[k], "readings");
+    vals[k++] = &st->readings;
+    snprintf(keys[k], sizeof keys[k], "seq_gaps");
+    vals[k++] = &st->seq_gaps;
+    snprintf(keys[k], sizeof keys[k], "seq_missed");
+    vals[k++] = &st->seq_missed;
+    assert(k == NKEYS);
+
+    char buf[1024];
+    assert(snprintf(buf, sizeof buf, "%s", msg) < (int)sizeof buf);
+    buf[strcspn(buf, "\n")] = '\0';
+    char *save = NULL;
+    char *tok = strtok_r(buf, " ", &save);
+    for (k = 0; k < NKEYS; k++, tok = strtok_r(NULL, " ", &save)) {
+        assert(tok != NULL);
+        char *eq = strchr(tok, '=');
+        assert(eq != NULL);
+        *eq = '\0';
+        assert(strcmp(tok, keys[k]) == 0);
+        char *end;
+        errno = 0;
+        *vals[k] = strtoll(eq + 1, &end, 10);
+        assert(errno == 0 && end != eq + 1 && *end == '\0');
+    }
+    assert(tok == NULL); /* nothing after the last key */
+}
+
+/* Read the next status line, checking it against the previous one. */
+static void next_status(FILE *err, struct status *st, const struct status *prev)
+{
+    char line[1024];
+    read_until(err, "] HEARTBEAT ", line, sizeof line);
+    parse_status(line, st);
+    assert(st->uptime_s > prev->uptime_s);
+    assert(st->readings >= prev->readings && st->seq_gaps >= prev->seq_gaps &&
+           st->seq_missed >= prev->seq_missed);
+    for (int i = 0; i < CHILDREN; i++) {
+        assert(st->alive[i] == 0 || st->alive[i] == 1);
+        assert(st->restarts[i] >= prev->restarts[i]);
+        if (st->alive[i])
+            assert(st->pid[i] > 0 && st->rss_kb[i] > 0);
+        else
+            assert(st->pid[i] == 0 && st->rss_kb[i] == -1);
+    }
+}
+
+/* Kill child i and read status lines until it is back with a new pid. */
+static void kill_and_wait_status(FILE *err, int i, struct status *st)
+{
+    struct status prev = *st;
+    assert(kill((pid_t)prev.pid[i], SIGKILL) == 0);
+    for (int n = 0; !(st->alive[i] && st->pid[i] != prev.pid[i]); n++) {
+        assert(n < 15); /* the first restart waits 1 s */
+        struct status last = *st;
+        next_status(err, st, &last);
+    }
+    assert(st->restarts[i] == prev.restarts[i] + 1);
+    fprintf(stderr, "test_supervisor: status %s pid %lld -> %lld restarts=%lld readings=%lld\n",
+            names[i], prev.pid[i], st->pid[i], st->restarts[i], st->readings);
+}
+
+static void test_status_line(void)
+{
+    sup_extra_arg = "--status-ms=1000";
+    FILE *err;
+    long pids[CHILDREN];
+    pid_t sup = start_system(&err, pids);
+    sup_extra_arg = NULL;
+
+    struct status st = { .uptime_s = -1 }, prev;
+    for (int n = 0; n < 3 || st.readings == 0; n++) {
+        assert(n < 15); /* readings reach the hub within a few seconds */
+        prev = st;
+        next_status(err, &st, &prev);
+        for (int i = 0; i < CHILDREN; i++) {
+            assert(st.alive[i] == 1 && st.pid[i] == pids[i] && st.restarts[i] == 0);
+        }
+    }
+
+    kill_and_wait_status(err, 1, &st); /* light_proc */
+    long long before = st.readings;
+    kill_and_wait_status(err, 0, &st); /* hub: its totals carry over */
+    assert(st.readings >= before);
+    for (int n = 0; st.readings <= before; n++) {
+        assert(n < 15); /* the new hub's readings add on */
+        prev = st;
+        next_status(err, &st, &prev);
+    }
+    assert(stop_system(sup, err) == CHILDREN);
+}
+
 int main(int argc, char **argv)
 {
     (void)argc;
@@ -744,6 +869,7 @@ int main(int argc, char **argv)
     test_crash_loop_backoff();
     test_hang_sigstop();
     test_unplugged_sensor_no_restart();
+    test_status_line();
 
     remove_csvs();
     for (int i = 2; i >= 0; i--)

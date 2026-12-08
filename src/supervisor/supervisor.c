@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -22,9 +23,10 @@
  * Supervisor: starts every other process of the system from a static table
  * and stays their parent.
  *
- * Usage: supervisor [--backend=real|fake]
+ * Usage: supervisor [--backend=real|fake] [--status-ms=N]
  *
  *   --backend   passed to both sensors (default: real, as theirs)
+ *   --status-ms interval of the status line below (default: 1 hour, min 1000)
  *
  * Children are started in table order. The hub comes first, and the sensors
  * only once it accepts connections, because a sensor exits if its first
@@ -71,6 +73,23 @@
  * every fd above 3 close-on-exec too, so fds the supervisor itself inherited
  * without the flag are not passed on, and restarts leak none.
  *
+ * Status: every --status-ms (default STATUS_INTERVAL_MS, one hour), counted
+ * from START, one HEARTBEAT line gives the state of the system. Every field is
+ * always present, in this order, as space-separated key=value integers:
+ *
+ *   uptime_s=N
+ *   then for each child (hub, light_proc, soil_proc):
+ *     <name>.alive=0|1 <name>.pid=N <name>.rss_kb=N <name>.restarts=N
+ *   readings=N seq_gaps=N seq_missed=N
+ *
+ * A dead child has pid=0 and rss_kb=-1; rss_kb is VmRSS from
+ * /proc/<pid>/status (-1 if it cannot be read). restarts counts the restarts
+ * scheduled since START. readings/seq_gaps/seq_missed are the hub's totals,
+ * sent in its heartbeats (see sock_heartbeat_stats()) and summed across hub
+ * restarts; what a dying hub counted after its last heartbeat (< 2 s) is lost.
+ * If the loop falls behind, missed lines are skipped, not logged in a burst.
+ * tools/status_log.py parses and checks these lines.
+ *
  * Exit codes:
  *   0  clean exit (SIGTERM/SIGINT, every child stopped when asked)
  *   1  runtime failure (a child could not be started or had to be killed)
@@ -91,6 +110,8 @@
 #define RESTART_RESET_MS     60000L /* uptime after which failures reset */
 #define HEARTBEAT_CHECK_MS   1000L  /* heartbeats are drained this often */
 #define HANG_TERM_GRACE_MS   2000L  /* SIGTERM to SIGKILL for a hung child */
+#define STATUS_INTERVAL_MS   3600000L /* default --status-ms: hourly */
+#define STATUS_MIN_MS        1000L
 
 #define HB_CHILD_FD  3 /* the child's heartbeat socket, as in HB_FD_ARG */
 #define HB_FD_ARG    "--heartbeat-fd=3"
@@ -139,9 +160,16 @@ static sigset_t orig_mask; /* restored in children */
 static int stop_signal;    /* SIGTERM or SIGINT once received */
 static bool stopping;      /* stopping children: do not restart them */
 
+static int64_t status_ms = STATUS_INTERVAL_MS; /* from --status-ms */
+static int64_t status_at_ms;     /* mono_ms() of the next status line */
+static int64_t started_at_ms;    /* mono_ms() at START */
+static struct sock_hub_stats hub_cur;  /* the running hub's last reported totals */
+static struct sock_hub_stats hub_base; /* totals of hubs that have died */
+
 static void usage(FILE *out)
 {
-    fprintf(out, "usage: supervisor [--backend=real|fake]  (default: real)\n");
+    fprintf(out, "usage: supervisor [--backend=real|fake] [--status-ms=N]"
+                 "  (defaults: real, %ld)\n", STATUS_INTERVAL_MS);
 }
 
 static int64_t mono_ms(void)
@@ -224,6 +252,12 @@ static void reap_children(void)
                 c = &children[i];
                 c->pid = 0;
                 close_hb(c);
+                if (i == CHILD_HUB) { /* a new hub counts from 0 */
+                    hub_base.readings += hub_cur.readings;
+                    hub_base.seq_gaps += hub_cur.seq_gaps;
+                    hub_base.seq_missed += hub_cur.seq_missed;
+                    hub_cur = (struct sock_hub_stats){ 0 };
+                }
                 break;
             }
         }
@@ -434,11 +468,14 @@ static int start_all(const char *dir)
     return 0;
 }
 
-/* ms until the next thing to do: a pending restart or hang SIGKILL (0 if
- * overdue), and at most HEARTBEAT_CHECK_MS, the heartbeat check interval. */
+/* ms until the next thing to do: a pending restart or hang SIGKILL, or the
+ * status line (0 if overdue), and at most HEARTBEAT_CHECK_MS, the heartbeat
+ * check interval. */
 static int64_t next_wait(void)
 {
     int64_t wait = HEARTBEAT_CHECK_MS, now = mono_ms();
+    if (status_at_ms - now < wait)
+        wait = status_at_ms > now ? status_at_ms - now : 0;
     for (int i = 0; i < CHILD_COUNT; i++) {
         const int64_t ats[] = { children[i].restart_at_ms, children[i].kill_at_ms };
         for (size_t k = 0; k < sizeof ats / sizeof ats[0]; k++) {
@@ -452,15 +489,18 @@ static int64_t next_wait(void)
     return wait;
 }
 
-/* Read every heartbeat queued on c's socket; true if there was any. */
+/* Read every heartbeat queued on c's socket; true if there was any. The
+ * hub's carry its totals, of which the latest are kept. */
 static bool drain_heartbeats(struct child *c)
 {
     bool got = false;
     for (;;) {
-        char buf[64];
+        unsigned char buf[64];
         ssize_t n = recv(c->hb_fd, buf, sizeof buf, MSG_DONTWAIT);
         if (n >= 0) {
             got = true;
+            if (c == &children[CHILD_HUB] && n == (ssize_t)SOCK_HUB_BEAT_SIZE)
+                memcpy(&hub_cur, buf + 1, sizeof hub_cur);
             continue;
         }
         if (errno == EINTR)
@@ -532,6 +572,60 @@ static void run_restarts(const char *dir)
     }
 }
 
+/* VmRSS of pid in kB, from /proc/<pid>/status; -1 if it cannot be read.
+ * A missing file only means the child just died, so that is not logged. */
+static long read_rss_kb(pid_t pid)
+{
+    char path[48];
+    snprintf(path, sizeof path, "/proc/%ld/status", (long)pid);
+    FILE *f = fopen(path, "re"); /* close-on-exec: no leak into children */
+    if (f == NULL) {
+        if (errno != ENOENT && errno != ESRCH)
+            log_warn(EV_SYSCALL_FAIL, "op=read_status pid=%ld err=%s",
+                     (long)pid, strerror(errno));
+        return -1;
+    }
+    long kb = -1;
+    char line[128];
+    while (fgets(line, sizeof line, f) != NULL) {
+        if (sscanf(line, "VmRSS: %ld kB", &kb) == 1)
+            break;
+        kb = -1;
+    }
+    bool rerr = ferror(f);
+    if (fclose(f) != 0 || rerr)
+        log_warn(EV_SYSCALL_FAIL, "op=read_status pid=%ld err=%s", (long)pid,
+                 rerr ? "read failed" : strerror(errno));
+    else if (kb < 0)
+        log_warn(EV_SYSCALL_FAIL, "op=read_status pid=%ld err=no VmRSS", (long)pid);
+    return kb;
+}
+
+/* Log the status line (see the top of this file) if it is due. */
+static void log_status(void)
+{
+    int64_t now = mono_ms();
+    if (now < status_at_ms)
+        return;
+    /* Next one on the grid from START, skipping any missed ones. */
+    status_at_ms += ((now - status_at_ms) / status_ms + 1) * status_ms;
+
+    char kids[CHILD_COUNT][128];
+    for (int i = 0; i < CHILD_COUNT; i++) {
+        const struct child *c = &children[i];
+        long rss = c->pid != 0 ? read_rss_kb(c->pid) : -1;
+        snprintf(kids[i], sizeof kids[i], "%s.alive=%d %s.pid=%ld %s.rss_kb=%ld %s.restarts=%u",
+                 c->name, c->pid != 0, c->name, (long)c->pid, c->name, rss, c->name,
+                 c->restarts);
+    }
+    _Static_assert(CHILD_COUNT == 3, "status line format lists three children");
+    log_info(EV_HEARTBEAT, "uptime_s=%lld %s %s %s readings=%llu seq_gaps=%llu seq_missed=%llu",
+             (long long)((now - started_at_ms) / 1000), kids[0], kids[1], kids[2],
+             (unsigned long long)(hub_base.readings + hub_cur.readings),
+             (unsigned long long)(hub_base.seq_gaps + hub_cur.seq_gaps),
+             (unsigned long long)(hub_base.seq_missed + hub_cur.seq_missed));
+}
+
 static bool any_running(int first, int last)
 {
     for (int i = first; i <= last; i++)
@@ -601,6 +695,7 @@ int main(int argc, char **argv)
 {
     static const struct option opts[] = {
         { "backend", required_argument, NULL, 'b' },
+        { "status-ms", required_argument, NULL, 's' },
         { "help",    no_argument,       NULL, 'h' },
         { NULL, 0, NULL, 0 },
     };
@@ -612,6 +707,20 @@ int main(int argc, char **argv)
         case 'b':
             backend = optarg;
             break;
+        case 's': {
+            char *end;
+            errno = 0;
+            long long v = strtoll(optarg, &end, 10);
+            if (errno != 0 || end == optarg || *end != '\0' || v < STATUS_MIN_MS ||
+                v > INT64_MAX / 4) {
+                fprintf(stderr, "supervisor: invalid --status-ms value '%s' (min %ld)\n",
+                        optarg, STATUS_MIN_MS);
+                usage(stderr);
+                return EXIT_USAGE;
+            }
+            status_ms = v;
+            break;
+        }
         case 'h':
             usage(stdout);
             return EXIT_OK;
@@ -646,7 +755,10 @@ int main(int argc, char **argv)
         log_error(EV_SYSCALL_FAIL, "op=readlink path=/proc/self/exe err=%s", strerror(-rc));
         return EXIT_RUNTIME;
     }
-    log_info(EV_START, "children=%d backend=%s bindir=%s", CHILD_COUNT, backend, dir);
+    log_info(EV_START, "children=%d backend=%s bindir=%s status_ms=%lld", CHILD_COUNT,
+             backend, dir, (long long)status_ms);
+    started_at_ms = mono_ms();
+    status_at_ms = started_at_ms + status_ms;
 
     int exit_code = EXIT_OK;
     rc = start_all(dir);
@@ -655,6 +767,7 @@ int main(int argc, char **argv)
         if (rc == 0 && stop_signal == 0) {
             check_hangs();
             run_restarts(dir);
+            log_status();
         }
     }
     if (rc < 0)

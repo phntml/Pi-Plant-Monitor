@@ -73,10 +73,12 @@
  * All buffered rows are written before the hub exits.
  *
  * Supervisor heartbeats: with --heartbeat-fd=N (an inherited socket; the
- * supervisor passes 3), a 1-byte datagram goes to it at START and then from
- * the tick, every HUB_SUP_HEARTBEAT_MS. Sent from the epoll loop, they stop
- * if the loop hangs, so the supervisor can restart the hub. A failed send is
- * logged once (SYSCALL_FAIL op=heartbeat) and is never fatal.
+ * supervisor passes 3), a datagram goes to it at START and then from the
+ * tick, every HUB_SUP_HEARTBEAT_MS. Sent from the epoll loop, they stop if
+ * the loop hangs, so the supervisor can restart the hub. Each one carries the
+ * hub's totals since it started (readings accepted, SEQ_GAP events, readings
+ * missed; see sock_heartbeat_stats()), which the supervisor logs hourly. A
+ * failed send is logged once (SYSCALL_FAIL op=heartbeat) and is never fatal.
  *
  * Exit codes:
  *   0  clean exit (SIGTERM/SIGINT)
@@ -136,6 +138,7 @@ static volatile sig_atomic_t stop_requested;
 static int sup_fd = -1;          /* supervisor heartbeat socket; -1 = none */
 static int64_t sup_beat_ns;      /* CLOCK_MONOTONIC of the last beat sent */
 static bool sup_failing;         /* last beat failed; logged once */
+static struct sock_hub_stats totals; /* since start, sent with each beat */
 
 static void on_stop(int sig)
 {
@@ -239,6 +242,8 @@ static bool check_seq(struct client *c, uint32_t seq)
         uint32_t count = seq - c->next_seq;
         c->seq_gaps++;
         c->seq_missed += count;
+        totals.seq_gaps++;
+        totals.seq_missed += count;
         log_warn(EV_SEQ_GAP, "sensor=%s expected=%u got=%u missing=%u-%u count=%u total=%llu",
                  client_name(c), c->next_seq, seq, c->next_seq, seq - 1, count,
                  (unsigned long long)c->seq_missed);
@@ -383,6 +388,7 @@ static void handle_client(int epfd, struct client *c, struct store *store)
     const struct msg_reading *r = &m.u.reading;
     if (!check_seq(c, r->seq))
         return;
+    totals.readings++;
     health_reading(r);
     rc = store_put(store, r);
     if (rc < 0 && rc != -ENOBUFS) /* store logs its own drops */
@@ -396,7 +402,7 @@ static void beat_supervisor(int64_t now)
     if (sup_fd < 0)
         return;
     sup_beat_ns = now;
-    int rc = sock_heartbeat(sup_fd);
+    int rc = sock_heartbeat_stats(sup_fd, &totals);
     if (rc < 0 && !sup_failing)
         log_warn(EV_SYSCALL_FAIL, "op=heartbeat fd=%d err=%s", sup_fd, strerror(-rc));
     sup_failing = rc < 0;

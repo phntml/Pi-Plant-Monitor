@@ -18,6 +18,8 @@ Each child also sends the supervisor a heartbeat every 2s over an inherited sock
 
 Children inherit only fds 0-2 and the heartbeat socket on fd 3: every fd the system opens is close-on-exec, and the supervisor marks every fd above 3 close-on-exec before each exec, including fds it inherited without the flag. To check, compare `ls -l /proc/$(pgrep -x light_proc)/fd` before and after a few `kill -9`s; the count stays the same.
 
+Once an hour (`--status-ms=N` to change it, min 1000) the supervisor logs one status line: `HEARTBEAT uptime_s=... <child>.alive=0|1 <child>.pid=... <child>.rss_kb=... <child>.restarts=...` for hub, light_proc and soil_proc, then the hub's `readings= seq_gaps= seq_missed=` totals (sent in its heartbeats, summed across hub restarts). A dead child shows `pid=0 rss_kb=-1`. `tools/status_log.py [--max-gap-s=N] supervisor.log` turns these lines into CSV and exits 1 on a malformed line or a gap over N seconds (default 3700).
+
 To see all 4 processes, with the supervisor as the parent (PPID) of the other three, run this in a second terminal:
 
 ```
