@@ -74,7 +74,10 @@ enum log_level {
     X(SENSOR_RECOVERED) /* good readings are back after SENSOR_STALE */ \
     X(STORE_RECOVERED)  /* startup cut a partial last row off a CSV; bytes= */ \
     X(CHILD_STARTED)    /* supervisor exec'd a child; name= pid= */ \
-    X(CHILD_EXITED)     /* supervisor reaped a child; name= pid= code=|sig= */
+    X(CHILD_EXITED)     /* supervisor reaped a child; name= pid= code=|sig= */ \
+    X(CHILD_HUNG)       /* no heartbeat for timeout_ms; name= pid= silent_ms= timeout_ms= */ \
+    X(SENSOR_FAULT)     /* sensor reads started failing (once per outage); sensor= err= seq= */ \
+    X(SENSOR_OK)        /* sensor reads good again after SENSOR_FAULT; sensor= down_ms= failed= seq= */
 
 #define LOG_EVENT_ENUM_(name) EV_##name,
 enum log_ev {

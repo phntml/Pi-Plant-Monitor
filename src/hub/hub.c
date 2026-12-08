@@ -24,7 +24,7 @@
  * appends every reading to a CSV through the store.
  *
  * Usage: hub [--socket=PATH] [--csv-dir=DIR | --csv=PATH] [--stale-ms=N]
- *            [--flush-ms=N]
+ *            [--flush-ms=N] [--heartbeat-fd=N]
  *
  * Readings go to one file per UTC day, DIR/YYYY-MM-DD.csv (see store.h). The
  * default DIR is relative to the repo root; DIR is created if missing, but not
@@ -72,12 +72,18 @@
  * --flush-ms old; the age is checked each tick, so that can be one tick late.
  * All buffered rows are written before the hub exits.
  *
+ * Supervisor heartbeats: with --heartbeat-fd=N (an inherited socket; the
+ * supervisor passes 3), a 1-byte datagram goes to it at START and then from
+ * the tick, every HUB_SUP_HEARTBEAT_MS. Sent from the epoll loop, they stop
+ * if the loop hangs, so the supervisor can restart the hub. A failed send is
+ * logged once (SYSCALL_FAIL op=heartbeat) and is never fatal.
+ *
  * Exit codes:
  *   0  clean exit (SIGTERM/SIGINT)
  *   1  runtime failure (socket, CSV, epoll or timer could not be set up)
  *   2  usage error
  *
- * Not yet: analysis, hub heartbeats.
+ * Not yet: analysis.
  */
 
 #define EXIT_OK      0
@@ -90,6 +96,7 @@
 #define HUB_BACKLOG          8
 #define HUB_TICK_MS          1000L
 #define HUB_STALE_MS_DEFAULT 6000L /* 3x the sensors' 2 s heartbeat */
+#define HUB_SUP_HEARTBEAT_MS 2000L /* design doc: heartbeats every 2 s */
 
 #define STALE_PERIODS        3     /* good readings missed before SENSOR_STALE */
 #define STALE_MIN_MS         3000L /* must stay well above HUB_TICK_MS */
@@ -126,6 +133,10 @@ static struct sensor_health health[SENSOR_SOIL + 1]; /* by sensor_id; [0] unused
 
 static volatile sig_atomic_t stop_requested;
 
+static int sup_fd = -1;          /* supervisor heartbeat socket; -1 = none */
+static int64_t sup_beat_ns;      /* CLOCK_MONOTONIC of the last beat sent */
+static bool sup_failing;         /* last beat failed; logged once */
+
 static void on_stop(int sig)
 {
     (void)sig;
@@ -135,7 +146,7 @@ static void on_stop(int sig)
 static void usage(FILE *out)
 {
     fprintf(out, "usage: hub [--socket=PATH] [--csv-dir=DIR | --csv=PATH] [--stale-ms=N]"
-                 " [--flush-ms=N]  (defaults: %s, %s, %ld, %ld)\n",
+                 " [--flush-ms=N] [--heartbeat-fd=N]  (defaults: %s, %s, %ld, %ld, none)\n",
             HUB_SOCKET_DEFAULT, HUB_CSV_DIR_DEFAULT, HUB_STALE_MS_DEFAULT, STORE_FLUSH_MS);
 }
 
@@ -379,7 +390,19 @@ static void handle_client(int epfd, struct client *c, struct store *store)
                   client_name(c), r->seq, strerror(-rc));
 }
 
-/* Periodic work: staleness checks and flushing rows that are due. */
+/* Tell the supervisor the loop is alive, if it is listening. */
+static void beat_supervisor(int64_t now)
+{
+    if (sup_fd < 0)
+        return;
+    sup_beat_ns = now;
+    int rc = sock_heartbeat(sup_fd);
+    if (rc < 0 && !sup_failing)
+        log_warn(EV_SYSCALL_FAIL, "op=heartbeat fd=%d err=%s", sup_fd, strerror(-rc));
+    sup_failing = rc < 0;
+}
+
+/* Periodic work: supervisor heartbeat, staleness checks, flushing due rows. */
 static void on_tick(int tfd, struct client *clients, int64_t stale_ns, struct store *store)
 {
     uint64_t expirations;
@@ -387,6 +410,8 @@ static void on_tick(int tfd, struct client *clients, int64_t stale_ns, struct st
         log_warn(EV_SYSCALL_FAIL, "op=read_timerfd err=%s", strerror(errno));
 
     int64_t now = mono_ns();
+    if (now - sup_beat_ns >= HUB_SUP_HEARTBEAT_MS * NS_PER_MS)
+        beat_supervisor(now);
     for (int i = 0; i < HUB_MAX_CLIENTS; i++) {
         struct client *c = &clients[i];
         if (c->fd < 0 || c->stale)
@@ -410,6 +435,7 @@ int main(int argc, char **argv)
         { "csv-dir",  required_argument, NULL, 'd' },
         { "stale-ms", required_argument, NULL, 't' },
         { "flush-ms", required_argument, NULL, 'f' },
+        { "heartbeat-fd", required_argument, NULL, 'F' },
         { "help",     no_argument,       NULL, 'h' },
         { NULL, 0, NULL, 0 },
     };
@@ -454,6 +480,15 @@ int main(int argc, char **argv)
             }
             break;
         }
+        case 'F':
+            sup_fd = sock_heartbeat_fd(optarg);
+            if (sup_fd < 0) {
+                fprintf(stderr, "hub: invalid --heartbeat-fd '%s': %s\n", optarg,
+                        strerror(-sup_fd));
+                usage(stderr);
+                return EXIT_USAGE;
+            }
+            break;
         case 'h':
             usage(stdout);
             return EXIT_OK;
@@ -552,6 +587,7 @@ int main(int argc, char **argv)
     health_init();
     log_info(EV_START, "socket=%s %s=%s stale_ms=%ld flush_rows=%d flush_ms=%ld",
              socket_path, csv_key, csv_val, stale_ms, STORE_FLUSH_ROWS, flush_ms);
+    beat_supervisor(mono_ns());
 
     while (!stop_requested) {
         struct epoll_event evs[2 + HUB_MAX_CLIENTS];
@@ -599,6 +635,8 @@ cleanup:
             exit_code = EXIT_RUNTIME;
         }
     }
+    if (sup_fd >= 0 && sock_close(sup_fd) < 0)
+        exit_code = EXIT_RUNTIME;
     rc = store_shutdown(&store);
     if (rc < 0) {
         log_error(EV_STORE_ERROR, "op=close %s=%s err=%s", csv_key, csv_val, strerror(-rc));

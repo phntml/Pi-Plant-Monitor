@@ -7,12 +7,17 @@
  * Shared main for the sensor processes (light_proc, soil_proc).
  *
  * Usage: <proc> [--backend=real|fake] [--socket=PATH] [--count=N]
- *               [--period-ms=N]
+ *               [--period-ms=N] [--heartbeat-ms=N] [--heartbeat-fd=N]
+ *               [--unplug-file=PATH]
  *
  *   --backend    backend to read from (default: real)
  *   --socket     hub socket to send readings to (default: SENSOR_SOCKET_DEFAULT)
  *   --count      stop cleanly after N readings; 0 = run until signalled
  *   --period-ms  sample period (default: 1000 for light, 10000 for soil)
+ *   --heartbeat-ms  heartbeat interval, to the hub and the supervisor (2000)
+ *   --heartbeat-fd  inherited supervisor heartbeat socket (the supervisor
+ *                   passes 3); without it no supervisor heartbeats are sent
+ *   --unplug-file   fake backend only: reads fail with EIO while PATH exists
  *
  * Every reading from a simulated backend carries MSG_FLAG_SIMULATED.
  *

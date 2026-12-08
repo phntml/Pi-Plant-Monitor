@@ -67,6 +67,13 @@ int backend_init(struct backend *b, const char *name, enum sensor_kind kind);
 /* Read once. Fails with err == EBADF if b is not initialized. */
 struct backend_reading backend_read(struct backend *b);
 
+/*
+ * Fake backend only: while a file exists at path, its reads fail with EIO
+ * (a simulated unplug; see backend_fake.c). NULL turns it off. Applies to
+ * instances initialized after the call; path must outlive them.
+ */
+void backend_fake_set_unplug_file(const char *path);
+
 /* Close b; safe to call on an uninitialized or closed backend. 0 or -errno. */
 int backend_close(struct backend *b);
 

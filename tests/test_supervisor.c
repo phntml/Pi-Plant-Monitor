@@ -36,6 +36,19 @@
  * restarts it with attempt=1,2,3 and delay_ms=1000,2000,4000, and the starts
  * are at least that far apart, at increasing intervals. The other children
  * are never restarted, and the supervisor still stops cleanly.
+ *
+ * Hang: kill -STOP on light_proc, then on the hub. Each must be logged as
+ * CHILD_HUNG within the 10s heartbeat timeout plus one check interval (with
+ * silent_ms >= 10000), SIGKILLed (SIGNAL sig=KILL reason=hang_timeout) at
+ * least the 2s grace later, reaped as sig=KILL and restarted through the
+ * normal backoff path as a new child. Nothing else is restarted meanwhile:
+ * in particular the sensors survive the hub's hang, because their supervisor
+ * heartbeats do not depend on the hub.
+ *
+ * Unplugged sensor: light_proc runs with --unplug-file. Creating the file
+ * mid-run makes its reads fail for longer than the hang timeout plus grace;
+ * that must log SENSOR_FAULT exactly once and no CHILD_HUNG, CHILD_EXITED or
+ * CHILD_RESTART. Removing the file logs SENSOR_OK from the same pid.
  */
 
 #define CHILDREN 3
@@ -120,12 +133,12 @@ static pid_t spawn_supervisor(const char *path, FILE **err)
     return sup;
 }
 
-/* Start the supervisor in tmpdir and wait until the system is up. Its stderr,
- * shared with its children, is returned in *err and the children's pids, in
- * table order, in pids. */
-static pid_t start_system(FILE **err, long pids[CHILDREN])
+/* Start the supervisor at path in tmpdir and wait until the system is up. Its
+ * stderr, shared with its children, is returned in *err and the children's
+ * pids, in table order, in pids. */
+static pid_t start_system_at(const char *path, FILE **err, long pids[CHILDREN])
 {
-    pid_t sup = spawn_supervisor(prog, err);
+    pid_t sup = spawn_supervisor(path, err);
 
     /* Both sensors log START only after connecting to the hub. */
     char line[1024];
@@ -148,6 +161,11 @@ static pid_t start_system(FILE **err, long pids[CHILDREN])
     for (int i = 0; i < CHILDREN; i++)
         assert(parent_of(pids[i]) == (long)sup);
     return sup;
+}
+
+static pid_t start_system(FILE **err, long pids[CHILDREN])
+{
+    return start_system_at(prog, err, pids);
 }
 
 /* SIGTERM the supervisor and read its output to EOF (all processes gone).
@@ -343,6 +361,174 @@ static void test_crash_loop_backoff(void)
     assert(rmdir("bin") == 0);
 }
 
+#define HANG_TIMEOUT_MS 10000LL /* the supervisor's HEARTBEAT_TIMEOUT_MS */
+#define HANG_CHECK_MS   1000LL  /* its HEARTBEAT_CHECK_MS */
+#define HANG_GRACE_MS   2000LL  /* its HANG_TERM_GRACE_MS */
+
+/* Like read_until, but every supervisor child event (CHILD_HUNG,
+ * CHILD_EXITED, CHILD_RESTART, CHILD_STARTED) must be about only. */
+static void read_until_only(FILE *err, const char *want, const char *only,
+                            char *line, size_t size)
+{
+    static const char *const evs[] = { "] CHILD_HUNG ", "] CHILD_EXITED ",
+                                       "] CHILD_RESTART ", "] CHILD_STARTED " };
+    char name[48];
+    assert(snprintf(name, sizeof name, " name=%s ", only) < (int)sizeof name);
+    do {
+        assert(fgets(line, (int)size, err) != NULL); /* supervisor must not exit */
+        fputs(line, stderr);
+        for (size_t i = 0; i < sizeof evs / sizeof evs[0]; i++)
+            if (strstr(line, evs[i]) != NULL)
+                assert(strstr(line, name) != NULL);
+    } while (strstr(line, want) == NULL);
+}
+
+/* SIGSTOP child i and follow it through hang detection to its restart;
+ * returns the new pid. */
+static long hang_child(FILE *err, pid_t sup, int i, long pid)
+{
+    const char *name = names[i];
+    char want[128], line[1024];
+    long long stopped = mono_ms();
+    assert(kill((pid_t)pid, SIGSTOP) == 0);
+
+    assert(snprintf(want, sizeof want, "] CHILD_HUNG name=%s pid=%ld silent_ms=", name, pid)
+           < (int)sizeof want);
+    read_until_only(err, want, name, line, sizeof line);
+    long long hung = mono_ms();
+    long long silent;
+    long timeout;
+    assert(sscanf(strstr(line, want) + strlen(want), "%lld timeout_ms=%ld", &silent, &timeout)
+           == 2);
+    fprintf(stderr, "test_supervisor: %s hung after %lld ms stopped (silent_ms=%lld)\n",
+            name, hung - stopped, silent);
+    assert(strstr(line, " WARN supervisor[") != NULL);
+    assert(timeout == HANG_TIMEOUT_MS);
+    assert(silent > HANG_TIMEOUT_MS && silent <= HANG_TIMEOUT_MS + HANG_CHECK_MS + 500);
+    assert(hung - stopped <= HANG_TIMEOUT_MS + HANG_CHECK_MS + 500);
+
+    /* Still alive (stopped) until the SIGKILL: SIGTERM cannot act on it. */
+    assert(snprintf(want, sizeof want, "] SIGNAL name=%s pid=%ld sig=KILL reason=hang_timeout\n",
+                    name, pid) < (int)sizeof want);
+    read_until_only(err, want, name, line, sizeof line);
+    long long killed = mono_ms();
+    assert(killed - hung >= HANG_GRACE_MS - 100); /* both read a little late */
+
+    /* Then the normal crash path. */
+    assert(snprintf(want, sizeof want, "] CHILD_EXITED name=%s pid=%ld sig=KILL\n", name, pid)
+           < (int)sizeof want);
+    read_until_only(err, want, name, line, sizeof line);
+    assert(kill((pid_t)pid, 0) < 0 && errno == ESRCH);
+    assert(snprintf(want, sizeof want, "] CHILD_RESTART name=%s attempt=1 delay_ms=1000\n",
+                    name) < (int)sizeof want);
+    read_until_only(err, want, name, line, sizeof line);
+    assert(snprintf(want, sizeof want, "] CHILD_STARTED name=%s pid=", name) < (int)sizeof want);
+    read_until_only(err, want, name, line, sizeof line);
+    long npid;
+    assert(sscanf(strstr(line, want) + strlen(want), "%ld", &npid) == 1);
+    assert(npid != pid);
+    assert(parent_of(npid) == (long)sup);
+    assert(snprintf(want, sizeof want, " %s[%ld] START ", name, npid) < (int)sizeof want);
+    read_until_only(err, want, name, line, sizeof line);
+    assert(waitpid(sup, NULL, WNOHANG) == 0); /* supervisor still running */
+    return npid;
+}
+
+static void test_hang_sigstop(void)
+{
+    FILE *err;
+    long pids[CHILDREN];
+    pid_t sup = start_system(&err, pids);
+
+    pids[1] = hang_child(err, sup, 1, pids[1]); /* light_proc */
+    pids[0] = hang_child(err, sup, 0, pids[0]); /* hub */
+
+    /* The sensors lived through the hub's hang: same pids, still ours. */
+    for (int i = 1; i < CHILDREN; i++)
+        assert(parent_of(pids[i]) == (long)sup);
+
+    assert(stop_system(sup, err) == CHILDREN);
+    assert(access("hub.sock", F_OK) != 0);
+}
+
+#define UNPLUG_MS 15000LL /* longer than HANG_TIMEOUT_MS + HANG_GRACE_MS */
+
+/* Check one line of the unplug test; count light_proc's SENSOR_FAULTs. */
+static void check_unplug_line(const char *line, long lpid, int *faults)
+{
+    assert(strstr(line, "] CHILD_HUNG ") == NULL);
+    assert(strstr(line, "] CHILD_EXITED ") == NULL);
+    assert(strstr(line, "] CHILD_RESTART ") == NULL);
+    const char *lp = strstr(line, " light_proc[");
+    if (lp != NULL)
+        assert(atol(lp + strlen(" light_proc[")) == lpid); /* same process throughout */
+    if (lp != NULL && strstr(line, "] SENSOR_FAULT sensor=light err=Input/output error ") != NULL)
+        (*faults)++;
+}
+
+static void test_unplugged_sensor_no_restart(void)
+{
+    /* bin/: a copied supervisor, the real hub and soil_proc, and a light_proc
+     * wrapper that execs the real one with --unplug-file (same pid, same
+     * inherited heartbeat fd). */
+    char unplug[600], target[600];
+    assert(snprintf(unplug, sizeof unplug, "%s/unplug", tmpdir) < (int)sizeof unplug);
+    assert(mkdir("bin", 0755) == 0);
+    copy_supervisor("bin");
+    assert(snprintf(target, sizeof target, "%s/hub", bindir) < (int)sizeof target);
+    assert(symlink(target, "bin/hub") == 0);
+    assert(snprintf(target, sizeof target, "%s/soil_proc", bindir) < (int)sizeof target);
+    assert(symlink(target, "bin/soil_proc") == 0);
+    FILE *script = fopen("bin/light_proc", "w");
+    assert(script != NULL);
+    assert(fprintf(script, "#!/bin/sh\nexec '%s/light_proc' \"$@\" '--unplug-file=%s'\n",
+                   bindir, unplug) > 0);
+    assert(fclose(script) == 0);
+    assert(chmod("bin/light_proc", 0755) == 0);
+
+    char abs[512];
+    assert(realpath("bin/supervisor", abs) != NULL);
+    FILE *err;
+    long pids[CHILDREN];
+    pid_t sup = start_system_at(abs, &err, pids);
+    long lpid = pids[1];
+
+    /* Unplug for longer than a hang would take to be acted on. */
+    FILE *f = fopen(unplug, "w");
+    assert(f != NULL && fclose(f) == 0);
+    long long t0 = mono_ms();
+    int faults = 0;
+    char line[1024];
+    while (mono_ms() - t0 < UNPLUG_MS) {
+        assert(fgets(line, sizeof line, err) != NULL); /* light_proc logs every second */
+        fputs(line, stderr);
+        check_unplug_line(line, lpid, &faults);
+    }
+    assert(faults == 1);
+    assert(kill((pid_t)lpid, 0) == 0 && parent_of(lpid) == (long)sup);
+
+    /* Plug back in: reads recover in the same process. */
+    assert(unlink(unplug) == 0);
+    char want[64];
+    assert(snprintf(want, sizeof want, " light_proc[%ld] SENSOR_OK sensor=light ", lpid)
+           < (int)sizeof want);
+    do {
+        assert(fgets(line, sizeof line, err) != NULL);
+        fputs(line, stderr);
+        check_unplug_line(line, lpid, &faults);
+    } while (strstr(line, want) == NULL);
+    assert(faults == 1);
+    assert(kill((pid_t)lpid, 0) == 0 && parent_of(lpid) == (long)sup);
+
+    assert(stop_system(sup, err) == CHILDREN);
+    assert(access("hub.sock", F_OK) != 0);
+
+    const char *const files[] = { "bin/supervisor", "bin/hub", "bin/soil_proc", "bin/light_proc" };
+    for (size_t i = 0; i < sizeof files / sizeof files[0]; i++)
+        assert(unlink(files[i]) == 0);
+    assert(rmdir("bin") == 0);
+}
+
 int main(int argc, char **argv)
 {
     (void)argc;
@@ -368,6 +554,8 @@ int main(int argc, char **argv)
     test_clean_shutdown();
     test_kill9_each_child();
     test_crash_loop_backoff();
+    test_hang_sigstop();
+    test_unplugged_sensor_no_restart();
 
     remove_csvs();
     for (int i = 2; i >= 0; i--)

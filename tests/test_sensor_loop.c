@@ -68,6 +68,7 @@ static int64_t slow_read_ns;  /* every read takes this long */
 static int     stall_on_read; /* this read (0-based) also stalls ... */
 static int64_t stall_ns;      /* ... for this long */
 static int     reads_done;
+static int     fail_reads;    /* every read fails with EIO */
 
 static int test_init(void **state, enum sensor_kind kind)
 {
@@ -85,6 +86,8 @@ static struct backend_reading test_read(void *state)
     if (reads_done == stall_on_read && stall_ns > 0)
         sleep_ns(stall_ns);
     reads_done++;
+    if (fail_reads)
+        return (struct backend_reading){ .status = BACKEND_FAIL, .err = EIO };
     return (struct backend_reading){ .status = BACKEND_OK, .value = (double)reads_done };
 }
 
@@ -102,6 +105,7 @@ static const struct backend_ops test_ops = {
 /* ---- harness ----------------------------------------------------------- */
 
 static volatile sig_atomic_t child_stop;
+static int sup_pair[2] = { -1, -1 }; /* supervisor heartbeat socketpair, if any */
 
 static void on_alarm(int sig)
 {
@@ -163,8 +167,13 @@ static void run_loop(struct run *out, const struct sensor_loop_cfg *cfg_in,
         if (write(stats_pipe[1], &st, sizeof st) != (ssize_t)sizeof st)
             code = CHILD_ERROR;
         /* Leave no fds open: valgrind --track-fds counts them as errors. */
-        if (backend_close(&b) < 0 || close(sv[1]) < 0 || close(stats_pipe[1]) < 0)
+        /* With hub_path set the loop may have closed sv[1] itself (-1). */
+        if (backend_close(&b) < 0 || (sv[1] >= 0 && close(sv[1]) < 0)
+            || close(stats_pipe[1]) < 0)
             code = CHILD_ERROR;
+        for (int i = 0; i < 2; i++)
+            if (sup_pair[i] >= 0 && close(sup_pair[i]) < 0)
+                code = CHILD_ERROR;
         _exit(code);
     }
     out->pid = pid;
@@ -215,6 +224,7 @@ static void reset_test_backend(void)
     slow_read_ns = 0;
     stall_on_read = -1;
     stall_ns = 0;
+    fail_reads = 0;
 }
 
 /* ---- tests ------------------------------------------------------------- */
@@ -399,6 +409,39 @@ static void test_disconnect(void)
     assert(run.exit_code == CHILD_DISCONNECTED);
 }
 
+/*
+ * 8. Supervisor heartbeats are independent of sensor reporting: with the hub
+ * gone (peer closed, reconnects failing) and every read failing, one beat
+ * still goes to sup_fd at start and on every heartbeat tick.
+ */
+static void test_supervisor_beats(void)
+{
+    reset_test_backend();
+    fail_reads = 1;
+    assert(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sup_pair) == 0);
+    const struct sensor_loop_cfg cfg = {
+        .kind = SENSOR_LIGHT, .period_ns = 50 * MS, .heartbeat_ns = 100 * MS, .count = 0,
+        .hub_path = "/nonexistent/hub.sock", .sup_fd = sup_pair[1],
+    };
+    run_loop(&run, &cfg, &test_ops, 1000 * MS, 1);
+    assert(run.exit_code == CHILD_OK);
+    assert(run.stats.hub_lost == 1 && run.stats.reconnects == 0);
+    assert(run.stats.heartbeats == 0); /* none reached the hub */
+    assert(run.stats.readings >= 15);
+
+    assert(close(sup_pair[1]) == 0);
+    int beats = 0;
+    char c;
+    while (recv(sup_pair[0], &c, 1, MSG_DONTWAIT) == 1)
+        beats++;
+    assert(errno == EAGAIN || errno == EWOULDBLOCK);
+    assert(close(sup_pair[0]) == 0);
+    sup_pair[0] = sup_pair[1] = -1;
+    fprintf(stderr, "test_sensor_loop: %d supervisor beats in 1 s at 100 ms\n", beats);
+    assert(beats >= 9 && beats <= 12); /* start + 10 ticks, with slack */
+    reset_test_backend();
+}
+
 /* 7. Invalid configuration is rejected before anything is sent. */
 static void test_bad_cfg(void)
 {
@@ -426,6 +469,7 @@ int main(void)
     test_overrun();
     test_stop();
     test_disconnect();
+    test_supervisor_beats();
     printf("test_sensor_loop: all asserts passed\n");
     return 0;
 }

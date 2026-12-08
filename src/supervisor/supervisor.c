@@ -1,4 +1,4 @@
-#define _GNU_SOURCE /* getopt_long, pipe2 */
+#define _GNU_SOURCE /* getopt_long, pipe2, SOCK_CLOEXEC */
 
 #include <errno.h>
 #include <fcntl.h>
@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -53,12 +54,22 @@
  * shutdown, or after a startup failure, are not restarted. A restarted hub is
  * not waited for: the sensors reconnect on their own.
  *
+ * Hangs: each child gets one end of a SOCK_DGRAM socketpair as fd 3
+ * (--heartbeat-fd=3) and sends a 1-byte heartbeat on it every 2s from its
+ * main loop, whatever the state of its sensor or of the hub. The supervisor
+ * drains these at least every HEARTBEAT_CHECK_MS. A child that has sent none
+ * for its heartbeat_timeout_ms (counted from its start until the first one)
+ * is alive but stuck: it is logged as CHILD_HUNG name= pid= silent_ms=
+ * timeout_ms=, sent SIGTERM, and HANG_TERM_GRACE_MS later SIGKILL (logged as
+ * SIGNAL sig=KILL reason=hang_timeout). Its death then takes the normal path
+ * above: CHILD_EXITED, then a CHILD_RESTART with backoff. A failing sensor
+ * read is reported by the sensor and the hub, never here, so an unplugged
+ * sensor is not restarted. Hangs are not checked while stopping.
+ *
  * Exit codes:
  *   0  clean exit (SIGTERM/SIGINT, every child stopped when asked)
  *   1  runtime failure (a child could not be started or had to be killed)
  *   2  usage error
- *
- * Not yet: heartbeat timeouts.
  */
 
 #define EXIT_OK      0
@@ -73,6 +84,11 @@
 #define RESTART_MIN_MS       1000L  /* delay before the first restart */
 #define RESTART_MAX_MS       60000L /* cap on the doubling delay */
 #define RESTART_RESET_MS     60000L /* uptime after which failures reset */
+#define HEARTBEAT_CHECK_MS   1000L  /* heartbeats are drained this often */
+#define HANG_TERM_GRACE_MS   2000L  /* SIGTERM to SIGKILL for a hung child */
+
+#define HB_CHILD_FD  3 /* the child's heartbeat socket, as in HB_FD_ARG */
+#define HB_FD_ARG    "--heartbeat-fd=3"
 
 #define CHILD_ARGV_MAX 8
 
@@ -80,8 +96,11 @@ struct child {
     const char *name;
     const char *path;           /* relative to the supervisor's own directory */
     char *argv[CHILD_ARGV_MAX]; /* argv[0] first, NULL-terminated */
-    long heartbeat_timeout_ms;  /* not enforced yet */
+    long heartbeat_timeout_ms;  /* hang timeout; 0: not monitored */
     pid_t pid;                  /* 0: not running */
+    int hb_fd;                  /* our end of its heartbeat socket; -1: none */
+    int64_t last_hb_ms;         /* mono_ms() of its start or last heartbeat */
+    int64_t kill_at_ms;         /* hung: SIGKILL due at this mono_ms(); 0: not hung */
     unsigned restarts;          /* total restarts scheduled */
     unsigned failures;          /* consecutive deaths; drives the delay */
     int64_t started_ms;         /* mono_ms() of the last successful start */
@@ -95,18 +114,18 @@ enum { CHILD_HUB, CHILD_LIGHT, CHILD_SOIL, CHILD_COUNT };
 static struct child children[CHILD_COUNT] = {
     [CHILD_HUB] = {
         .name = "hub", .path = "hub",
-        .argv = { "hub", "--socket=" HUB_SOCKET, NULL },
-        .heartbeat_timeout_ms = HEARTBEAT_TIMEOUT_MS,
+        .argv = { "hub", "--socket=" HUB_SOCKET, HB_FD_ARG, NULL },
+        .heartbeat_timeout_ms = HEARTBEAT_TIMEOUT_MS, .hb_fd = -1,
     },
     [CHILD_LIGHT] = {
         .name = "light_proc", .path = "light_proc",
-        .argv = { "light_proc", "--socket=" HUB_SOCKET, backend_arg, NULL },
-        .heartbeat_timeout_ms = HEARTBEAT_TIMEOUT_MS,
+        .argv = { "light_proc", "--socket=" HUB_SOCKET, backend_arg, HB_FD_ARG, NULL },
+        .heartbeat_timeout_ms = HEARTBEAT_TIMEOUT_MS, .hb_fd = -1,
     },
     [CHILD_SOIL] = {
         .name = "soil_proc", .path = "soil_proc",
-        .argv = { "soil_proc", "--socket=" HUB_SOCKET, backend_arg, NULL },
-        .heartbeat_timeout_ms = HEARTBEAT_TIMEOUT_MS,
+        .argv = { "soil_proc", "--socket=" HUB_SOCKET, backend_arg, HB_FD_ARG, NULL },
+        .heartbeat_timeout_ms = HEARTBEAT_TIMEOUT_MS, .hb_fd = -1,
     },
 };
 
@@ -168,6 +187,16 @@ static void schedule_restart(struct child *c)
              c->name, c->failures, (long long)delay);
 }
 
+/* Close a child's heartbeat socket, so none leaks across restarts. */
+static void close_hb(struct child *c)
+{
+    if (c->hb_fd >= 0) {
+        (void)sock_close(c->hb_fd); /* logs its own error; released either way */
+        c->hb_fd = -1;
+    }
+    c->kill_at_ms = 0;
+}
+
 /*
  * Reap every child that has exited. SIGCHLDs coalesce, so one signal may stand
  * for several deaths; waitpid(-1) also collects any child the table does not
@@ -189,6 +218,7 @@ static void reap_children(void)
             if (children[i].pid == pid) {
                 c = &children[i];
                 c->pid = 0;
+                close_hb(c);
                 break;
             }
         }
@@ -258,10 +288,20 @@ static int start_child(struct child *c, const char *dir)
         return -ENAMETOOLONG;
     }
 
+    /* Heartbeat socket first, so the exec-status pipe rarely lands on fd 3. */
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, sv) < 0) {
+        int err = errno;
+        log_error(EV_SYSCALL_FAIL, "op=socketpair name=%s err=%s", c->name, strerror(err));
+        return -err;
+    }
+
     int pfd[2];
     if (pipe2(pfd, O_CLOEXEC) < 0) {
         int err = errno;
         log_error(EV_SYSCALL_FAIL, "op=pipe2 name=%s err=%s", c->name, strerror(err));
+        (void)sock_close(sv[0]);
+        (void)sock_close(sv[1]);
         return -err;
     }
 
@@ -271,19 +311,36 @@ static int start_child(struct child *c, const char *dir)
         log_error(EV_SYSCALL_FAIL, "op=fork name=%s err=%s", c->name, strerror(err));
         (void)sock_close(pfd[0]);
         (void)sock_close(pfd[1]);
+        (void)sock_close(sv[0]);
+        (void)sock_close(sv[1]);
         return -err;
     }
     if (pid == 0) {
-        int err;
-        if (sigprocmask(SIG_SETMASK, &orig_mask, NULL) == 0)
+        /* Move the exec-status pipe off HB_CHILD_FD if it is there, then
+         * put the heartbeat end on it without CLOEXEC. */
+        int err = 0;
+        if (pfd[1] == HB_CHILD_FD) {
+            int moved = fcntl(pfd[1], F_DUPFD_CLOEXEC, HB_CHILD_FD + 1);
+            if (moved < 0)
+                err = errno;
+            else
+                pfd[1] = moved; /* fd 3 itself is replaced by dup2 below */
+        }
+        if (err == 0 && (sv[1] == HB_CHILD_FD ? fcntl(sv[1], F_SETFD, 0)
+                                              : dup2(sv[1], HB_CHILD_FD)) < 0)
+            err = errno;
+        if (err == 0 && sigprocmask(SIG_SETMASK, &orig_mask, NULL) == 0)
             execv(path, c->argv);
-        err = errno;
+        if (err == 0)
+            err = errno;
         /* If this write fails too, the parent still sees us exit 127. */
         ssize_t w = write(pfd[1], &err, sizeof err);
         (void)w;
         _exit(127);
     }
     c->pid = pid;
+    c->hb_fd = sv[0];
+    (void)sock_close(sv[1]);
     (void)sock_close(pfd[1]);
 
     int child_err = 0;
@@ -301,6 +358,7 @@ static int start_child(struct child *c, const char *dir)
         return -err; /* the caller's stop_children() reaps it */
     }
     c->started_ms = mono_ms();
+    c->last_hb_ms = c->started_ms; /* the first heartbeat is due within the timeout */
     log_info(EV_CHILD_STARTED, "name=%s pid=%ld", c->name, (long)pid);
     return 0;
 }
@@ -355,19 +413,84 @@ static int start_all(const char *dir)
     return 0;
 }
 
-/* ms until the earliest pending restart is due (0 if overdue), or -1 if none. */
-static int64_t next_restart_wait(void)
+/* ms until the next thing to do: a pending restart or hang SIGKILL (0 if
+ * overdue), and at most HEARTBEAT_CHECK_MS, the heartbeat check interval. */
+static int64_t next_wait(void)
 {
-    int64_t wait = -1, now = mono_ms();
+    int64_t wait = HEARTBEAT_CHECK_MS, now = mono_ms();
     for (int i = 0; i < CHILD_COUNT; i++) {
-        int64_t at = children[i].restart_at_ms;
-        if (at == 0)
-            continue;
-        int64_t left = at > now ? at - now : 0;
-        if (wait < 0 || left < wait)
-            wait = left;
+        const int64_t ats[] = { children[i].restart_at_ms, children[i].kill_at_ms };
+        for (size_t k = 0; k < sizeof ats / sizeof ats[0]; k++) {
+            if (ats[k] == 0)
+                continue;
+            int64_t left = ats[k] > now ? ats[k] - now : 0;
+            if (left < wait)
+                wait = left;
+        }
     }
     return wait;
+}
+
+/* Read every heartbeat queued on c's socket; true if there was any. */
+static bool drain_heartbeats(struct child *c)
+{
+    bool got = false;
+    for (;;) {
+        char buf[64];
+        ssize_t n = recv(c->hb_fd, buf, sizeof buf, MSG_DONTWAIT);
+        if (n >= 0) {
+            got = true;
+            continue;
+        }
+        if (errno == EINTR)
+            continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK)
+            log_error(EV_SYSCALL_FAIL, "op=recv name=%s fd=%d err=%s",
+                      c->name, c->hb_fd, strerror(errno));
+        return got;
+    }
+}
+
+static void signal_child(const struct child *c, int sig)
+{
+    /* pid is cleared only when reaped, so it cannot have been reused. */
+    if (kill(c->pid, sig) < 0)
+        log_error(EV_SYSCALL_FAIL, "op=kill name=%s pid=%ld sig=%d err=%s",
+                  c->name, (long)c->pid, sig, strerror(errno));
+}
+
+/*
+ * Detect hung children: alive (not reaped) but silent for their heartbeat
+ * timeout. A hung child gets SIGTERM, then SIGKILL after HANG_TERM_GRACE_MS;
+ * its death is reaped and restarted like any other. Only heartbeats count:
+ * sensor errors and hub state are reported elsewhere and never get here.
+ */
+static void check_hangs(void)
+{
+    int64_t now = mono_ms();
+    for (int i = 0; i < CHILD_COUNT; i++) {
+        struct child *c = &children[i];
+        if (c->pid == 0 || c->hb_fd < 0 || c->heartbeat_timeout_ms <= 0)
+            continue;
+        if (c->kill_at_ms != 0) {
+            if (now >= c->kill_at_ms) {
+                log_error(EV_SIGNAL, "name=%s pid=%ld sig=KILL reason=hang_timeout",
+                          c->name, (long)c->pid);
+                signal_child(c, SIGKILL);
+                c->kill_at_ms = INT64_MAX; /* sent; wait for the reap */
+            }
+            continue;
+        }
+        if (drain_heartbeats(c))
+            c->last_hb_ms = now;
+        int64_t silent = now - c->last_hb_ms;
+        if (silent > c->heartbeat_timeout_ms) {
+            log_warn(EV_CHILD_HUNG, "name=%s pid=%ld silent_ms=%lld timeout_ms=%ld",
+                     c->name, (long)c->pid, (long long)silent, c->heartbeat_timeout_ms);
+            signal_child(c, SIGTERM);
+            c->kill_at_ms = now + HANG_TERM_GRACE_MS;
+        }
+    }
 }
 
 /*
@@ -507,9 +630,11 @@ int main(int argc, char **argv)
     int exit_code = EXIT_OK;
     rc = start_all(dir);
     while (rc == 0 && stop_signal == 0) {
-        rc = next_signal(next_restart_wait());
-        if (rc == 0)
+        rc = next_signal(next_wait());
+        if (rc == 0 && stop_signal == 0) {
+            check_hangs();
             run_restarts(dir);
+        }
     }
     if (rc < 0)
         exit_code = EXIT_RUNTIME;
@@ -521,6 +646,8 @@ int main(int argc, char **argv)
         exit_code = EXIT_RUNTIME;
     if (stop_children(CHILD_HUB, CHILD_HUB) < 0)
         exit_code = EXIT_RUNTIME;
+    for (int i = 0; i < CHILD_COUNT; i++)
+        close_hb(&children[i]); /* any not yet reaped */
     if (exit_code == EXIT_OK)
         log_info(EV_STOP, NULL);
     return exit_code;

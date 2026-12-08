@@ -39,6 +39,27 @@ int sock_send(int fd, const struct msg *m);
  */
 int sock_recv(int fd, struct msg *m);
 
+/*
+ * Supervisor heartbeats. A supervised child is given one end of a SOCK_DGRAM
+ * socketpair as an inherited fd (--heartbeat-fd=N) and sends a 1-byte
+ * datagram on it every couple of seconds to say "my main loop is running".
+ * This is pure liveness: it must not depend on the hub or on sensor reads.
+ */
+
+/*
+ * Validate a --heartbeat-fd value: a decimal fd >= 3 that is open. Marks it
+ * close-on-exec. Returns the fd, or -EINVAL (not a number >= 3) or -EBADF
+ * (not open). Logs nothing; the caller reports a usage error.
+ */
+int sock_heartbeat_fd(const char *arg);
+
+/*
+ * Send one heartbeat without blocking and without SIGPIPE. A full buffer
+ * (EAGAIN) counts as success: the supervisor already has unread beats.
+ * Returns 0 or -errno, not logged: callers log the first failure only.
+ */
+int sock_heartbeat(int fd);
+
 /* Close fd, logging any error. Returns 0 or -errno. */
 int sock_close(int fd);
 

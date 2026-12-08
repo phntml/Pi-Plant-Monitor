@@ -39,6 +39,18 @@
  * (sensor, seq) is a reading's identity. With hub_path NULL a lost hub ends
  * the loop with SOCK_DISCONNECTED instead.
  *
+ * Supervisor heartbeats: with cfg->sup_fd set, a 1-byte datagram goes to it
+ * at start and on every heartbeat tick (see sock_heartbeat()), whether or not
+ * the hub is connected and whether or not reads succeed. It says only that
+ * this loop is running, so the supervisor restarts a hung process but never
+ * one whose sensor is unplugged or whose hub is gone. A failed send is
+ * logged once (SYSCALL_FAIL op=heartbeat) and never ends the loop.
+ *
+ * Sensor faults: the first failed read after good ones (or at start) logs
+ * SENSOR_FAULT once; the first good read after that logs SENSOR_OK with the
+ * outage length and failed-read count. Each failed read is still logged as
+ * SENSOR_ERROR and sent with MSG_FLAG_SENSOR_ERROR.
+ *
  * Stopping: the loop returns once *stop is nonzero. A signal handler that
  * sets it interrupts the sleep; one that arrives just before the sleep
  * starts is seen at the next wake-up, at most min(period, heartbeat) later.
@@ -51,6 +63,7 @@ struct sensor_loop_cfg {
     uint32_t count;               /* stop after this many readings; 0 = no limit */
     volatile sig_atomic_t *stop;  /* may be NULL */
     const char *hub_path;         /* reconnect here when the hub is lost; NULL = give up */
+    int sup_fd;                   /* supervisor heartbeat socket; 0 = none */
 };
 
 #define SENSOR_RING_LEN     64                 /* recent readings kept for replay */

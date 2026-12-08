@@ -93,9 +93,16 @@ struct link {
     uint32_t taken_down;  /* readings taken this outage */
 };
 
+/* Read-failure state, for logging SENSOR_FAULT / SENSOR_OK once per outage. */
+struct fault {
+    bool on;        /* SENSOR_FAULT logged, no good read since */
+    int64_t since;  /* CLOCK_MONOTONIC of the first failed read */
+    uint32_t failed; /* failed reads this outage */
+};
+
 /* Sample the backend into m, stamping it with the next seq. */
 static int take_reading(const struct sensor_loop_cfg *cfg, struct backend *b,
-                        struct sensor_loop_stats *st, struct msg *m)
+                        struct sensor_loop_stats *st, struct fault *ft, struct msg *m)
 {
     struct backend_reading r = backend_read(b);
 
@@ -112,11 +119,26 @@ static int take_reading(const struct sensor_loop_cfg *cfg, struct backend *b,
     }
     if (b->ops != NULL && b->ops->simulated)
         m->u.reading.flags |= MSG_FLAG_SIMULATED;
+    const char *sensor = sensor_kind_name(cfg->kind);
     if (r.status == BACKEND_OK) {
         m->u.reading.value = r.value;
+        if (ft->on) {
+            ft->on = false;
+            log_info(EV_SENSOR_OK, "sensor=%s down_ms=%lld failed=%u seq=%u", sensor,
+                     (long long)((m->u.reading.mono_ns - ft->since) / 1000000), ft->failed,
+                     st->readings);
+        }
     } else {
         m->u.reading.flags |= MSG_FLAG_SENSOR_ERROR;
         log_warn(EV_SENSOR_ERROR, "op=read seq=%u err=%s", st->readings, strerror(r.err));
+        if (!ft->on) {
+            ft->on = true;
+            ft->since = m->u.reading.mono_ns;
+            ft->failed = 0;
+            log_warn(EV_SENSOR_FAULT, "sensor=%s err=%s seq=%u", sensor, strerror(r.err),
+                     st->readings);
+        }
+        ft->failed++;
     }
     st->readings++;
     return 0;
@@ -199,6 +221,20 @@ static int try_reconnect(const struct sensor_loop_cfg *cfg, struct link *ln,
     return 0;
 }
 
+/*
+ * Tell the supervisor this loop is alive, if it is listening. Only the first
+ * failure of a run of failures is logged; none is fatal.
+ */
+static void beat_supervisor(const struct sensor_loop_cfg *cfg, bool *failing)
+{
+    if (cfg->sup_fd <= 0)
+        return;
+    int rc = sock_heartbeat(cfg->sup_fd);
+    if (rc < 0 && !*failing)
+        log_warn(EV_SYSCALL_FAIL, "op=heartbeat fd=%d err=%s", cfg->sup_fd, strerror(-rc));
+    *failing = rc < 0;
+}
+
 int sensor_loop(const struct sensor_loop_cfg *cfg, struct backend *b, int *fd,
                 struct sensor_loop_stats *st)
 {
@@ -216,8 +252,11 @@ int sensor_loop(const struct sensor_loop_cfg *cfg, struct backend *b, int *fd,
 
     struct ring ring = { .count = 0 }; /* 2.5 KiB, fixed: no allocation */
     struct link ln = { .fd = fd };
+    struct fault ft = { .on = false };
+    bool sup_failing = false;
 
-    /* First heartbeat right away, so liveness never waits on a sample. */
+    /* First heartbeats right away, so liveness never waits on a sample. */
+    beat_supervisor(cfg, &sup_failing);
     rc = on_send(cfg, &ln, st, send_heartbeat(cfg, *fd, pid, st), t0);
     if (rc != 0)
         return rc;
@@ -230,7 +269,8 @@ int sensor_loop(const struct sensor_loop_cfg *cfg, struct backend *b, int *fd,
 
         int64_t sample_at = t0 + (int64_t)k * cfg->period_ns;
         int64_t beat_at = t0 + (int64_t)j * cfg->heartbeat_ns;
-        int64_t other_at = ln.down ? ln.reconnect_at : beat_at;
+        /* Heartbeats stay on their grid while down: the supervisor's must. */
+        int64_t other_at = ln.down && ln.reconnect_at < beat_at ? ln.reconnect_at : beat_at;
         rc = sleep_until(sample_at < other_at ? sample_at : other_at);
         if (rc == -EINTR)
             continue; /* re-check *stop; deadlines are unchanged */
@@ -253,7 +293,7 @@ int sensor_loop(const struct sensor_loop_cfg *cfg, struct backend *b, int *fd,
 
         if (now >= sample_at) {
             struct msg m;
-            if ((rc = take_reading(cfg, b, st, &m)) < 0)
+            if ((rc = take_reading(cfg, b, st, &ft, &m)) < 0)
                 return rc;
             ring_push(&ring, &m.u.reading);
             if (ln.down) {
@@ -284,6 +324,7 @@ int sensor_loop(const struct sensor_loop_cfg *cfg, struct backend *b, int *fd,
         }
 
         if (now >= beat_at) {
+            beat_supervisor(cfg, &sup_failing); /* independent of the hub link */
             if (!ln.down) {
                 rc = on_send(cfg, &ln, st, send_heartbeat(cfg, *fd, pid, st), now);
                 if (rc != 0)

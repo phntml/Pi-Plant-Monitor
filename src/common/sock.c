@@ -3,7 +3,10 @@
 #include "sock.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -137,6 +140,40 @@ int sock_recv(int fd, struct msg *m)
         return log_err(__func__, "recvmsg", "message too long", EMSGSIZE);
     if ((size_t)n != sizeof *m)
         return log_err(__func__, "recvmsg", "message too short", EBADMSG);
+    return 0;
+}
+
+int sock_heartbeat_fd(const char *arg)
+{
+    if (arg == NULL || arg[0] < '0' || arg[0] > '9')
+        return -EINVAL;
+    errno = 0;
+    char *end;
+    long v = strtol(arg, &end, 10);
+    if (errno != 0 || *end != '\0' || v < 3 || v > INT_MAX)
+        return -EINVAL;
+    int fd = (int)v;
+    /* Look in /proc first rather than probe a possibly closed fd with
+     * fcntl(), which fd checkers (valgrind --track-fds) report as an error. */
+    char path[32];
+    snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+    if (access(path, F_OK) < 0)
+        return -EBADF;
+    int fl = fcntl(fd, F_GETFD);
+    if (fl < 0 || fcntl(fd, F_SETFD, fl | FD_CLOEXEC) < 0)
+        return -EBADF;
+    return fd;
+}
+
+int sock_heartbeat(int fd)
+{
+    static const char beat = 'h';
+    ssize_t n;
+    do {
+        n = send(fd, &beat, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
+        return -errno;
     return 0;
 }
 

@@ -2,7 +2,9 @@
 #undef NDEBUG
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -109,6 +111,41 @@ static void test_bad_name(void)
     assert(b.ops == NULL);
 }
 
+/* --unplug-file: reads fail with EIO while the file exists, and the synthetic
+ * sequence picks up where it left off once it is removed. */
+static void test_fake_unplug(void)
+{
+    char path[] = "/tmp/test_backend-unplug-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0 && close(fd) == 0);
+    assert(unlink(path) == 0); /* plugged in */
+
+    double want[4];
+    read_fake(SENSOR_SOIL, want, 4);
+
+    backend_fake_set_unplug_file(path);
+    struct backend b;
+    assert(backend_init(&b, "fake", SENSOR_SOIL) == 0);
+    backend_fake_set_unplug_file(NULL); /* only instances made while set */
+
+    struct backend_reading r = backend_read(&b);
+    assert(r.status == BACKEND_OK && r.value == want[0]);
+
+    fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600); /* unplug */
+    assert(fd >= 0 && close(fd) == 0);
+    for (int i = 0; i < 3; i++) {
+        r = backend_read(&b);
+        assert(r.status == BACKEND_FAIL && r.err == EIO);
+    }
+
+    assert(unlink(path) == 0); /* plug back in */
+    for (int i = 1; i < 4; i++) {
+        r = backend_read(&b);
+        assert(r.status == BACKEND_OK && r.err == 0 && r.value == want[i]);
+    }
+    assert(backend_close(&b) == 0);
+}
+
 /*
  * Run a sensor binary with one or two arguments (arg2 may be NULL); return
  * its exit status and put what it wrote to stderr in err.
@@ -192,6 +229,20 @@ static void test_sensor_args(const char *argv0, const char *proc)
     assert(strstr(err, "op=connect") != NULL);
     assert(strstr(err, "] START") == NULL);
 
+    /* Supervisor and unplug flags. */
+    assert(run_sensor(sensor, "--heartbeat-fd=abc", err, sizeof err) == 2);
+    assert(strstr(err, "invalid --heartbeat-fd value 'abc'") != NULL);
+    assert(run_sensor(sensor, "--heartbeat-fd=2", err, sizeof err) == 2); /* stdio */
+    int closed = open("/dev/null", O_RDONLY | O_CLOEXEC); /* a number known closed */
+    assert(closed >= 3 && close(closed) == 0);
+    char arg[32];
+    assert(snprintf(arg, sizeof arg, "--heartbeat-fd=%d", closed) < (int)sizeof arg);
+    assert(run_sensor(sensor, arg, err, sizeof err) == 2); /* not open */
+    assert(strstr(err, "Bad file descriptor") != NULL);
+    assert(run_sensor(sensor, "--unplug-file=/tmp/x", err, sizeof err) == 2); /* real */
+    assert(strstr(err, "--unplug-file needs --backend=fake") != NULL);
+    assert(run_sensor(sensor, "--unplug-file=", err, sizeof err) == 2);
+
     assert(run_sensor(sensor, "--help", err, sizeof err) == 0);
 }
 
@@ -203,6 +254,7 @@ int main(int argc, char **argv)
     test_fake_soil();
     test_fake_kinds_differ();
     test_bad_name();
+    test_fake_unplug();
     test_sensor_args(argv[0], "light_proc");
     test_sensor_args(argv[0], "soil_proc");
     printf("test_backend: all asserts passed\n");

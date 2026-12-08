@@ -1,8 +1,11 @@
+#define _POSIX_C_SOURCE 200809L /* access */
+
 #include "backend.h"
 
 #include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 /*
  * Fake backend: deterministic synthetic values for running the pipeline and
@@ -20,6 +23,13 @@
  *          to FAKE_SOIL_DRY, then is "watered" back to FAKE_SOIL_WET;
  *          +-0.3 jitter; clamped to [0, 100]. Consecutive values always
  *          differ, so stuck-value detection never fires on fake data.
+ *
+ * Unplug simulation (--unplug-file=PATH on the sensor, fake backend only; set
+ * with backend_fake_set_unplug_file() before backend_init()): while a file
+ * exists at PATH, every read fails with EIO, as a sensor pulled off its bus
+ * would. The synthetic sequence does not advance during the outage. Once the
+ * file is removed, reads succeed again. Lets tests unplug and replug a sensor
+ * in a running process without hardware.
  */
 
 #define FAKE_DAY_READS     600
@@ -43,7 +53,15 @@ struct fake_state {
     uint64_t rng;
     double   prev;
     int      have_prev;
+    const char *unplug_file; /* reads fail with EIO while it exists; NULL = never */
 };
+
+static const char *fake_unplug_file; /* copied into each new instance */
+
+void backend_fake_set_unplug_file(const char *path)
+{
+    fake_unplug_file = path;
+}
 
 /* xorshift64; returns a uniform value in [-1, 1]. */
 static double jitter(struct fake_state *s)
@@ -90,6 +108,7 @@ static int fake_init(void **state, enum sensor_kind kind)
         return -ENOMEM;
     s->kind = kind;
     s->rng = FAKE_SEED;
+    s->unplug_file = fake_unplug_file;
     *state = s;
     return 0;
 }
@@ -97,6 +116,8 @@ static int fake_init(void **state, enum sensor_kind kind)
 static struct backend_reading fake_read(void *state)
 {
     struct fake_state *s = state;
+    if (s->unplug_file != NULL && access(s->unplug_file, F_OK) == 0)
+        return (struct backend_reading){ .status = BACKEND_FAIL, .err = EIO };
     double v;
     switch (s->kind) {
     case SENSOR_LIGHT:
