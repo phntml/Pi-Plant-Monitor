@@ -107,9 +107,17 @@ static void test_bad_name(void)
     assert(backend_init(&b, "fake", (enum sensor_kind)3) == -EINVAL);
     assert(b.ops == NULL);
 
-    /* Real soil is not implemented yet: it must fail, never invent values. */
-    assert(backend_init(&b, "real", SENSOR_SOIL) == -ENOSYS);
-    assert(b.ops == NULL);
+    /* Real soil needs the SPI device: without it init fails with the open()
+     * error; with it (on the Pi) init configures SPI and close releases it. */
+    if (access(MCP3008_SPI_DEV, F_OK) != 0) {
+        assert(backend_init(&b, "real", SENSOR_SOIL) == -ENOENT);
+        assert(b.ops == NULL);
+    } else {
+        assert(backend_init(&b, "real", SENSOR_SOIL) == 0);
+        assert(b.ops == backend_find("real"));
+        assert(backend_close(&b) == 0);
+        assert(b.ops == NULL);
+    }
 
     /* Real light needs the I2C bus: without it init fails with the open()
      * error; with it (on the Pi) init opens the bus and close releases it. */
@@ -230,11 +238,12 @@ static void test_sensor_args(const char *argv0, const char *proc)
     assert(strstr(err, "invalid --heartbeat-ms value '0'") != NULL);
     assert(run_sensor(sensor, "--heartbeat-ms=", err, sizeof err) == 2);
 
-    /* Default backend is real. Soil is not implemented and light needs the
-     * I2C bus, so without it init fails; with it (light on the Pi) init works
-     * and connect fails. Either way: runtime failure, logged, nothing sent. */
+    /* Default backend is real. Light needs the I2C bus and soil the SPI
+     * device, so without it init fails; with it (on the Pi) init works and
+     * connect fails. Either way: runtime failure, logged, nothing sent. */
+    const char *dev = strcmp(proc, "soil_proc") == 0 ? MCP3008_SPI_DEV : BH1750_I2C_BUS;
     assert(run_sensor(sensor, "--socket=/nonexistent/hub.sock", err, sizeof err) == 1);
-    if (strcmp(proc, "soil_proc") == 0 || access(BH1750_I2C_BUS, F_OK) != 0)
+    if (access(dev, F_OK) != 0)
         assert(strstr(err, "SENSOR_ERROR op=init backend=real") != NULL);
     else
         assert(strstr(err, "op=connect") != NULL);

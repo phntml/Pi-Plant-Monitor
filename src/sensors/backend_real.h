@@ -21,4 +21,24 @@
 /* Convert a raw BH1750 reading to lux. Pure; no hardware access. */
 double bh1750_raw_to_lux(uint16_t raw);
 
+/*
+ * Soil: probe AOUT -> MCP3008 CH0, MCP3008 on SPI0 CE0.
+ *   init:  SPI mode 0, 8 bits/word, 1 MHz
+ *   read:  one 3-byte full-duplex transfer
+ *            tx {START_BIT, SINGLE_ENDED | ch << 4, 0x00}
+ *            raw = ((rx[1] & 0x03) << 8) | rx[2]      (10 bits)
+ *          moisture % = soil_raw_to_percent(raw)
+ */
+#define MCP3008_SPI_DEV        "/dev/spidev0.0"
+#define MCP3008_SPI_MODE       0       /* SPI_MODE_0: CPOL=0, CPHA=0 */
+#define MCP3008_SPI_BITS       8
+#define MCP3008_SPI_SPEED_HZ   1000000
+#define MCP3008_START_BIT      0x01
+#define MCP3008_SINGLE_ENDED   0x80
+#define SOIL_MCP3008_CHANNEL   0
+
+/* Convert a raw MCP3008 soil reading to moisture %, clamped to 0..100.
+ * Pure; no hardware access. */
+double soil_raw_to_percent(uint16_t raw);
+
 #endif /* BACKEND_REAL_H */
