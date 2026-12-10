@@ -1,0 +1,120 @@
+2026-12-08T10:09:36.930Z INFO supervisor[2400] START children=3 backend=real bindir=/home/phntm/Pi-Plant-Monitor/build/bin status_ms=3600000
+2026-12-08T10:09:36.932Z INFO supervisor[2400] CHILD_STARTED name=hub pid=2401
+2026-12-08T10:09:36.936Z INFO hub[2401] START socket=hub.sock csv_dir=docs/evidence/readings stale_ms=6000 flush_rows=10 flush_ms=15000
+2026-12-08T10:09:36.943Z INFO hub[2401] CONNECT fd=8
+2026-12-08T10:09:36.943Z INFO hub[2401] SENSOR_DISCONNECTED sensor=unknown fd=8 seq_gaps=0 seq_missed=0
+2026-12-08T10:09:36.944Z INFO supervisor[2400] CHILD_STARTED name=light_proc pid=2403
+2026-12-08T10:09:36.946Z INFO supervisor[2400] CHILD_STARTED name=soil_proc pid=2404
+2026-12-08T10:09:36.946Z INFO hub[2401] CONNECT fd=8
+2026-12-08T10:09:36.946Z INFO light_proc[2403] START backend=real sensor=light period_ms=1000 heartbeat_ms=2000
+2026-12-08T10:09:36.947Z INFO hub[2401] CONNECT fd=9
+2026-12-08T10:09:36.947Z INFO soil_proc[2404] START backend=real sensor=soil period_ms=10000 heartbeat_ms=2000
+2026-12-08T10:11:32.518Z INFO supervisor[2400] SIGNAL sig=INT
+2026-12-08T10:11:32.518Z INFO soil_proc[2404] SIGNAL sig=TERM readings=12
+2026-12-08T10:11:32.518Z INFO light_proc[2403] SIGNAL sig=TERM readings=116
+2026-12-08T10:11:32.518Z INFO soil_proc[2404] SENSOR_EXIT code=0 reason=signal sig=TERM readings=12 heartbeats=58 lost=0 reconnects=0
+2026-12-08T10:11:32.518Z INFO light_proc[2403] SENSOR_EXIT code=0 reason=signal sig=TERM readings=116 heartbeats=58 lost=0 reconnects=0
+2026-12-08T10:11:32.518Z INFO soil_proc[2404] STOP readings=12 heartbeats=58 missed=0 lost=0 reconnects=0
+2026-12-08T10:11:32.518Z INFO light_proc[2403] STOP readings=116 heartbeats=58 missed=0 lost=0 reconnects=0
+2026-12-08T10:11:32.519Z INFO hub[2401] SENSOR_DISCONNECTED sensor=soil fd=9 seq_gaps=0 seq_missed=0
+2026-12-08T10:11:32.519Z INFO supervisor[2400] CHILD_EXITED name=light_proc pid=2403 code=0
+2026-12-08T10:11:32.519Z INFO hub[2401] SENSOR_DISCONNECTED sensor=light fd=8 seq_gaps=0 seq_missed=0
+2026-12-08T10:11:32.519Z INFO supervisor[2400] CHILD_EXITED name=soil_proc pid=2404 code=0
+2026-12-08T10:11:32.519Z INFO hub[2401] SIGNAL stopping
+2026-12-08T10:11:32.526Z INFO hub[2401] STOP
+2026-12-08T10:11:32.526Z INFO supervisor[2400] CHILD_EXITED name=hub pid=2401 code=0
+2026-12-08T10:11:32.526Z INFO supervisor[2400] SYSTEM_STOPPED sig=INT code=0
+2026-12-08T10:11:32.526Z INFO supervisor[2400] STOP
+2026-12-08T10:12:24.055Z INFO supervisor[2418] START children=3 backend=real bindir=/home/phntm/Pi-Plant-Monitor/build/bin status_ms=3600000
+2026-12-08T10:12:24.057Z INFO supervisor[2418] CHILD_STARTED name=hub pid=2419
+2026-12-08T10:12:24.059Z INFO hub[2419] START socket=hub.sock csv_dir=docs/evidence/readings stale_ms=6000 flush_rows=10 flush_ms=15000
+2026-12-08T10:12:24.067Z INFO hub[2419] CONNECT fd=8
+2026-12-08T10:12:24.067Z INFO hub[2419] SENSOR_DISCONNECTED sensor=unknown fd=8 seq_gaps=0 seq_missed=0
+2026-12-08T10:12:24.068Z INFO supervisor[2418] CHILD_STARTED name=light_proc pid=2421
+2026-12-08T10:12:24.070Z INFO supervisor[2418] CHILD_STARTED name=soil_proc pid=2422
+2026-12-08T10:12:24.070Z INFO hub[2419] CONNECT fd=8
+2026-12-08T10:12:24.070Z INFO light_proc[2421] START backend=real sensor=light period_ms=1000 heartbeat_ms=2000
+2026-12-08T10:12:24.071Z INFO hub[2419] CONNECT fd=9
+2026-12-08T10:12:24.071Z INFO soil_proc[2422] START backend=real sensor=soil period_ms=10000 heartbeat_ms=2000
+2026-12-08T10:15:20.153Z INFO supervisor[2418] SIGNAL sig=INT
+2026-12-08T10:15:20.153Z INFO soil_proc[2422] SIGNAL sig=TERM readings=18
+2026-12-08T10:15:20.153Z INFO light_proc[2421] SIGNAL sig=TERM readings=177
+2026-12-08T10:15:20.153Z INFO soil_proc[2422] SENSOR_EXIT code=0 reason=signal sig=TERM readings=18 heartbeats=89 lost=0 reconnects=0
+2026-12-08T10:15:20.153Z INFO hub[2419] SENSOR_DISCONNECTED sensor=soil fd=9 seq_gaps=0 seq_missed=0
+2026-12-08T10:15:20.153Z INFO light_proc[2421] SENSOR_EXIT code=0 reason=signal sig=TERM readings=177 heartbeats=89 lost=0 reconnects=0
+2026-12-08T10:15:20.153Z INFO soil_proc[2422] STOP readings=18 heartbeats=89 missed=0 lost=0 reconnects=0
+2026-12-08T10:15:20.153Z INFO light_proc[2421] STOP readings=177 heartbeats=89 missed=0 lost=0 reconnects=0
+2026-12-08T10:15:20.153Z INFO hub[2419] SENSOR_DISCONNECTED sensor=light fd=8 seq_gaps=0 seq_missed=0
+2026-12-08T10:15:20.154Z INFO supervisor[2418] CHILD_EXITED name=light_proc pid=2421 code=0
+2026-12-08T10:15:20.154Z INFO supervisor[2418] CHILD_EXITED name=soil_proc pid=2422 code=0
+2026-12-08T10:15:20.154Z INFO hub[2419] SIGNAL stopping
+2026-12-08T10:15:20.159Z INFO hub[2419] STOP
+2026-12-08T10:15:20.159Z INFO supervisor[2418] CHILD_EXITED name=hub pid=2419 code=0
+2026-12-08T10:15:20.159Z INFO supervisor[2418] SYSTEM_STOPPED sig=INT code=0
+2026-12-08T10:15:20.159Z INFO supervisor[2418] STOP
+2026-12-08T10:16:19.369Z INFO supervisor[2452] START children=3 backend=real bindir=/home/phntm/Pi-Plant-Monitor/build/bin status_ms=3600000
+2026-12-08T10:16:19.371Z INFO supervisor[2452] CHILD_STARTED name=hub pid=2453
+2026-12-08T10:16:19.374Z INFO hub[2453] START socket=hub.sock csv_dir=docs/evidence/readings stale_ms=6000 flush_rows=10 flush_ms=15000
+2026-12-08T10:16:19.382Z INFO hub[2453] CONNECT fd=8
+2026-12-08T10:16:19.382Z INFO hub[2453] SENSOR_DISCONNECTED sensor=unknown fd=8 seq_gaps=0 seq_missed=0
+2026-12-08T10:16:19.383Z INFO supervisor[2452] CHILD_STARTED name=light_proc pid=2455
+2026-12-08T10:16:19.385Z INFO supervisor[2452] CHILD_STARTED name=soil_proc pid=2456
+2026-12-08T10:16:19.385Z INFO hub[2453] CONNECT fd=8
+2026-12-08T10:16:19.385Z INFO light_proc[2455] START backend=real sensor=light period_ms=1000 heartbeat_ms=2000
+2026-12-08T10:16:19.386Z INFO hub[2453] CONNECT fd=9
+2026-12-08T10:16:19.386Z INFO soil_proc[2456] START backend=real sensor=soil period_ms=10000 heartbeat_ms=2000
+2026-12-08T11:16:19.370Z INFO supervisor[2452] HEARTBEAT uptime_s=3600 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=3959 seq_gaps=0 seq_missed=0
+2026-12-08T12:16:19.370Z INFO supervisor[2452] HEARTBEAT uptime_s=7200 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=7918 seq_gaps=0 seq_missed=0
+2026-12-08T13:16:19.371Z INFO supervisor[2452] HEARTBEAT uptime_s=10800 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=11878 seq_gaps=0 seq_missed=0
+2026-12-08T14:16:19.371Z INFO supervisor[2452] HEARTBEAT uptime_s=14400 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=15839 seq_gaps=0 seq_missed=0
+2026-12-08T15:16:19.371Z INFO supervisor[2452] HEARTBEAT uptime_s=18000 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=19799 seq_gaps=0 seq_missed=0
+2026-12-08T16:16:19.371Z INFO supervisor[2452] HEARTBEAT uptime_s=21600 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=23759 seq_gaps=0 seq_missed=0
+2026-12-08T17:16:19.370Z INFO supervisor[2452] HEARTBEAT uptime_s=25200 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=27718 seq_gaps=0 seq_missed=0
+2026-12-08T18:16:19.370Z INFO supervisor[2452] HEARTBEAT uptime_s=28800 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=31678 seq_gaps=0 seq_missed=0
+2026-12-08T19:16:19.371Z INFO supervisor[2452] HEARTBEAT uptime_s=32400 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=35637 seq_gaps=0 seq_missed=0
+2026-12-08T20:16:19.371Z INFO supervisor[2452] HEARTBEAT uptime_s=36000 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=39599 seq_gaps=0 seq_missed=0
+2026-12-08T21:16:19.371Z INFO supervisor[2452] HEARTBEAT uptime_s=39600 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=43558 seq_gaps=0 seq_missed=0
+2026-12-08T22:16:19.370Z INFO supervisor[2452] HEARTBEAT uptime_s=43200 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=47518 seq_gaps=0 seq_missed=0
+2026-12-08T23:16:19.371Z INFO supervisor[2452] HEARTBEAT uptime_s=46800 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=51477 seq_gaps=0 seq_missed=0
+2026-12-09T00:16:19.371Z INFO supervisor[2452] HEARTBEAT uptime_s=50400 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=55439 seq_gaps=0 seq_missed=0
+2026-12-09T01:16:19.371Z INFO supervisor[2452] HEARTBEAT uptime_s=54000 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=59397 seq_gaps=0 seq_missed=0
+2026-12-09T02:16:19.371Z INFO supervisor[2452] HEARTBEAT uptime_s=57600 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=63357 seq_gaps=0 seq_missed=0
+2026-12-09T03:16:19.371Z INFO supervisor[2452] HEARTBEAT uptime_s=61200 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=67319 seq_gaps=0 seq_missed=0
+2026-12-09T04:16:19.370Z INFO supervisor[2452] HEARTBEAT uptime_s=64800 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=71278 seq_gaps=0 seq_missed=0
+2026-12-09T05:16:19.370Z INFO supervisor[2452] HEARTBEAT uptime_s=68400 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=75239 seq_gaps=0 seq_missed=0
+2026-12-09T06:16:19.371Z INFO supervisor[2452] HEARTBEAT uptime_s=72000 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=79198 seq_gaps=0 seq_missed=0
+2026-12-09T07:16:19.371Z INFO supervisor[2452] HEARTBEAT uptime_s=75600 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=83159 seq_gaps=0 seq_missed=0
+2026-12-09T08:16:19.370Z INFO supervisor[2452] HEARTBEAT uptime_s=79200 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=87119 seq_gaps=0 seq_missed=0
+2026-12-09T09:16:19.371Z INFO supervisor[2452] HEARTBEAT uptime_s=82800 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=91079 seq_gaps=0 seq_missed=0
+2026-12-09T10:16:19.370Z INFO supervisor[2452] HEARTBEAT uptime_s=86400 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=95037 seq_gaps=0 seq_missed=0
+2026-12-09T11:16:19.371Z INFO supervisor[2452] HEARTBEAT uptime_s=90000 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=98999 seq_gaps=0 seq_missed=0
+2026-12-09T12:16:19.370Z INFO supervisor[2452] HEARTBEAT uptime_s=93600 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=102958 seq_gaps=0 seq_missed=0
+2026-12-09T13:16:19.371Z INFO supervisor[2452] HEARTBEAT uptime_s=97200 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=106919 seq_gaps=0 seq_missed=0
+2026-12-09T14:16:19.370Z INFO supervisor[2452] HEARTBEAT uptime_s=100800 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=110879 seq_gaps=0 seq_missed=0
+2026-12-09T15:16:19.371Z INFO supervisor[2452] HEARTBEAT uptime_s=104400 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=114839 seq_gaps=0 seq_missed=0
+2026-12-09T16:16:19.371Z INFO supervisor[2452] HEARTBEAT uptime_s=108000 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=118797 seq_gaps=0 seq_missed=0
+2026-12-09T17:16:19.371Z INFO supervisor[2452] HEARTBEAT uptime_s=111600 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=122758 seq_gaps=0 seq_missed=0
+2026-12-09T18:16:19.370Z INFO supervisor[2452] HEARTBEAT uptime_s=115200 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=126717 seq_gaps=0 seq_missed=0
+2026-12-09T19:16:19.371Z INFO supervisor[2452] HEARTBEAT uptime_s=118800 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=130678 seq_gaps=0 seq_missed=0
+2026-12-09T20:16:19.371Z INFO supervisor[2452] HEARTBEAT uptime_s=122400 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=134637 seq_gaps=0 seq_missed=0
+2026-12-09T21:16:19.371Z INFO supervisor[2452] HEARTBEAT uptime_s=126000 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=138599 seq_gaps=0 seq_missed=0
+2026-12-09T22:16:19.371Z INFO supervisor[2452] HEARTBEAT uptime_s=129600 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=142557 seq_gaps=0 seq_missed=0
+2026-12-09T23:16:19.370Z INFO supervisor[2452] HEARTBEAT uptime_s=133200 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=146519 seq_gaps=0 seq_missed=0
+2026-12-10T00:16:19.370Z INFO supervisor[2452] HEARTBEAT uptime_s=136800 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=150477 seq_gaps=0 seq_missed=0
+2026-12-10T01:16:19.370Z INFO supervisor[2452] HEARTBEAT uptime_s=140400 hub.alive=1 hub.pid=2453 hub.rss_kb=1552 hub.restarts=0 light_proc.alive=1 light_proc.pid=2455 light_proc.rss_kb=1504 light_proc.restarts=0 soil_proc.alive=1 soil_proc.pid=2456 soil_proc.rss_kb=1504 soil_proc.restarts=0 readings=154439 seq_gaps=0 seq_missed=0
+2026-12-10T01:27:39.043Z INFO supervisor[2452] SIGNAL sig=INT
+2026-12-10T01:27:39.043Z INFO soil_proc[2456] SIGNAL sig=TERM readings=14108
+2026-12-10T01:27:39.043Z INFO light_proc[2455] SIGNAL sig=TERM readings=141080
+2026-12-10T01:27:39.043Z INFO light_proc[2455] SENSOR_EXIT code=0 reason=signal sig=TERM readings=141080 heartbeats=70540 lost=0 reconnects=0
+2026-12-10T01:27:39.043Z INFO soil_proc[2456] SENSOR_EXIT code=0 reason=signal sig=TERM readings=14108 heartbeats=70540 lost=0 reconnects=0
+2026-12-10T01:27:39.043Z INFO light_proc[2455] STOP readings=141080 heartbeats=70540 missed=0 lost=0 reconnects=0
+2026-12-10T01:27:39.043Z INFO soil_proc[2456] STOP readings=14108 heartbeats=70540 missed=0 lost=0 reconnects=0
+2026-12-10T01:27:39.044Z INFO hub[2453] SENSOR_DISCONNECTED sensor=soil fd=9 seq_gaps=0 seq_missed=0
+2026-12-10T01:27:39.044Z INFO hub[2453] SENSOR_DISCONNECTED sensor=light fd=8 seq_gaps=0 seq_missed=0
+2026-12-10T01:27:39.044Z INFO supervisor[2452] CHILD_EXITED name=light_proc pid=2455 code=0
+2026-12-10T01:27:39.044Z INFO supervisor[2452] CHILD_EXITED name=soil_proc pid=2456 code=0
+2026-12-10T01:27:39.044Z INFO hub[2453] SIGNAL stopping
+2026-12-10T01:27:39.049Z INFO hub[2453] STOP
+2026-12-10T01:27:39.050Z INFO supervisor[2452] CHILD_EXITED name=hub pid=2453 code=0
+2026-12-10T01:27:39.050Z INFO supervisor[2452] SYSTEM_STOPPED sig=INT code=0
+2026-12-10T01:27:39.050Z INFO supervisor[2452] STOP

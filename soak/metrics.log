@@ -1,0 +1,5 @@
+nohup: ignoring input and appending output to 'nohup.out'
+soak_metrics: process hub is not running
+soak_metrics: process light_proc is not running
+soak_metrics: process soil_proc is not running
+soak_metrics: process supervisor is not running
