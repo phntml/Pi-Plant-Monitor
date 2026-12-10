@@ -1,4 +1,4 @@
-# <CS370 Term Project- Green>: team rules
+# <CS370 Term Project- Green>: Rules
 ## Commands
 - Build: ‘make‘ Cross/deploy: ‘make deploy PI=pi@<host>‘
 - Tests: ‘make test‘ Sanitizers: ‘make asan‘ Valgrind: ‘make memcheck‘
@@ -24,4 +24,4 @@ may live there.
 - Multi-file or algorithmic change: plan first, wait for approval.
 - Hardware bugs: paste real evidence (dmesg, timing capture,
 /proc/interrupts). No fixes proposed from a verbal description.
-- Commit only from a green state; message format "M<n>: <what>".
+- Commit only from a green state.
