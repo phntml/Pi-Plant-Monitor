@@ -54,7 +54,7 @@ sys.path.insert(0, str(REPO / "ui"))
 
 from plant import CSV_DIR_DEFAULT, SENSORS, TS_FORMAT  # noqa: E402
 
-OUT_DEFAULT = REPO / "soak/metrics.csv"
+OUT_DEFAULT = REPO / "docs/evidence/soak/metrics.csv"
 PERIODS_MS = {"light": 1000, "soil": 10000}  # src/common/msg.h PERIOD_MS_*
 PROCS = ("hub", "light_proc", "soil_proc", "supervisor")
 SENSOR_COLS = ("samples", "dropped", "seq_gaps", "restarts",

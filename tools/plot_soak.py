@@ -40,7 +40,7 @@ matplotlib.use("Agg")
 import matplotlib.dates as mdates  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
 
-METRICS_DEFAULT = REPO / "soak/metrics.csv"
+METRICS_DEFAULT = REPO / "docs/evidence/soak/metrics.csv"
 LOG_DEFAULT = REPO / "plant.log"
 OUT_DIR_DEFAULT = REPO / "docs/evidence/graphs"
 JITTER_TARGET_MS = 50.0
