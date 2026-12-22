@@ -1,7 +1,7 @@
 # Pi Plant Monitor
 A Raspberry Pi 4 system, written in C, that tracks light and soil moisture for house plant owners who are away during the day.
 
-![](image.png)
+![](docs/evidence/image.png)
 
 ## Features
 - **Fault Isolation**: Each sesnor runs its own process and sends the readings to an `epoll` hub over a Unix domain socket.
